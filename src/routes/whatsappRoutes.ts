@@ -70,7 +70,7 @@ const templateHeaderUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 16 * 1024 * 1024, files: 1 },
   fileFilter(_request, file, callback) {
-    callback(null, ["image/jpeg", "image/png", "video/mp4", "application/pdf"].includes(file.mimetype));
+    callback(null, file.mimetype.startsWith("image/") || ["video/mp4", "application/pdf"].includes(file.mimetype));
   },
 });
 whatsappRouter.post("/templates/header-sample", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, templateHeaderUpload.single("file"), asyncHandler(uploadWhatsAppTemplateHeader));

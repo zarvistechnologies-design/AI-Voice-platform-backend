@@ -1,5 +1,6 @@
 import { env } from "../config/env.js";
 import { HttpError } from "../utils/httpError.js";
+import sharp from "sharp";
 
 const GRAPH_BASE_URL = "https://graph.facebook.com";
 const COEXISTENCE_WEBHOOK_FIELDS = ["smb_message_echoes", "smb_app_state_sync", "history"] as const;
@@ -294,18 +295,28 @@ export async function uploadWhatsAppTemplateHeaderSample(
     "video/mp4": { type: "VIDEO", maxBytes: 16 * 1024 * 1024 },
     "application/pdf": { type: "DOCUMENT", maxBytes: 100 * 1024 * 1024 },
   };
-  const config = supported[file.mimetype];
+  let uploadFile = file;
+  if (file.mimetype.startsWith("image/") && !supported[file.mimetype]) {
+    try {
+      const converted = await sharp(file.buffer, { limitInputPixels: 40_000_000 }).jpeg({ quality: 90 }).toBuffer();
+      uploadFile = { ...file, buffer: converted, mimetype: "image/jpeg", size: converted.byteLength };
+    } catch {
+      throw new HttpError(400, "This image could not be converted. Choose a valid JPG or PNG image.");
+    }
+  }
+  const config = supported[uploadFile.mimetype];
   if (!config) throw new HttpError(400, "Choose a JPG, PNG, MP4, or PDF sample file.");
-  if (!file.size || file.size > config.maxBytes) throw new HttpError(400, `The selected ${config.type.toLowerCase()} sample exceeds Meta's size limit.`);
+  if (!uploadFile.size || uploadFile.size > config.maxBytes) throw new HttpError(400, `The selected ${config.type.toLowerCase()} sample exceeds Meta's size limit.`);
 
   const initUrl = new URL(`${GRAPH_BASE_URL}/${env.whatsappApiVersion}/${encodeURIComponent(env.metaAppId)}/uploads`);
-  initUrl.searchParams.set("file_length", String(file.size));
-  initUrl.searchParams.set("file_type", file.mimetype);
+  initUrl.searchParams.set("file_length", String(uploadFile.size));
+  initUrl.searchParams.set("file_type", uploadFile.mimetype);
   initUrl.searchParams.set("access_token", accessToken);
   const initResponse = await fetch(initUrl, { method: "POST", signal: AbortSignal.timeout(20_000) });
   const initData = (await initResponse.json().catch(() => ({}))) as { id?: string; error?: { message?: string } };
   if (!initResponse.ok || !initData.id) throw new HttpError(initResponse.status || 502, initData.error?.message || "Meta could not start the media upload.");
 
+  // Preserve signed portions of Meta's session ID by encoding the complete ID.
   const uploadResponse = await fetch(`${GRAPH_BASE_URL}/${env.whatsappApiVersion}/${encodeURIComponent(initData.id)}`, {
     method: "POST",
     headers: {
@@ -313,7 +324,7 @@ export async function uploadWhatsAppTemplateHeaderSample(
       "file_offset": "0",
       "Content-Type": "application/octet-stream",
     },
-    body: new Blob([Uint8Array.from(file.buffer)], { type: file.mimetype }),
+    body: new Blob([Uint8Array.from(uploadFile.buffer)], { type: uploadFile.mimetype }),
     signal: AbortSignal.timeout(30_000),
   });
   const uploadData = (await uploadResponse.json().catch(() => ({}))) as { h?: string; error?: { message?: string } };
