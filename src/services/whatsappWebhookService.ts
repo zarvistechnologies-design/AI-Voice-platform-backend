@@ -706,7 +706,21 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
           // ----------------------------------------------------
           // 4. Automated AI Auto-Reply & Keyword Flow Routing
           // ----------------------------------------------------
-          if (conversation.mode === "ai" && accessToken && phoneNumberId) {
+          // A deliberate keyword can start an active flow even after a chat was
+          // handed to a human. Ordinary messages must still respect human mode.
+          const humanModeKeywordFlow = conversation.mode === "human" && !optedOut && !optedIn && accessToken && phoneNumberId
+            ? (await WhatsAppFlowModel.find({
+                ownerId,
+                status: "active",
+                triggerType: "keyword",
+                $or: [{ phoneNumberId: "" }, { phoneNumberId }, { phoneNumberId: { $exists: false } }],
+              })).find((flow) => String(flow.triggerKeyword || "")
+                .split(",")
+                .map((keyword) => keyword.trim().toLowerCase())
+                .filter(Boolean)
+                .some((keyword) => content.toLowerCase().includes(keyword)))
+            : undefined;
+          if ((conversation.mode === "ai" || humanModeKeywordFlow) && accessToken && phoneNumberId) {
             try {
               const [agentConfig, liveCustomAgents] = await Promise.all([
                 WhatsAppAgentConfigModel.findOne({ ownerId }),
@@ -875,10 +889,11 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                       $or: [{ phoneNumberId: "" }, { phoneNumberId: phoneNumberId }, { phoneNumberId: { $exists: false } }],
                     })
                   : null;
-                const resumedFlow = conversation.activeFlowId
+                const resumedFlow = !humanModeKeywordFlow && conversation.activeFlowId
                   ? activeFlows.find((f) => String(f._id) === conversation.activeFlowId) || previewFlow || undefined
                   : undefined;
                 const matchedFlow =
+                  humanModeKeywordFlow ||
                   resumedFlow ||
                   activeFlows.find((flow) => {
                     if (flow.phoneNumberId && flow.phoneNumberId !== phoneNumberId) return false;
@@ -1227,6 +1242,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                   conversation.flowResumeAt = scheduledResumeAt;
                   conversation.flowWaitCancelOnReply = scheduledCancelOnReply;
                   if (switchToHuman) conversation.mode = "human";
+                  else if (humanModeKeywordFlow) conversation.mode = "ai";
                   await conversation.save();
 
                   if (touchedNodeIds.size > 0) {

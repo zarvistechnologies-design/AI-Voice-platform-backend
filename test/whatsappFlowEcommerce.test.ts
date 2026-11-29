@@ -324,7 +324,7 @@ test("live webhook runs an active property flow without an AI agent or AI auto-r
   const conversation = {
     _id: "conversation_live_test",
     contactName: "Alex",
-    mode: "ai",
+    mode: "human",
     unreadCount: 0,
     activeFlowId: "",
     activeFlowNodeId: "",
@@ -387,8 +387,13 @@ test("live webhook runs an active property flow without an AI agent or AI auto-r
       messages: [message],
     } }] }],
   });
+  await receive({ id: "in_0", from: "919876543210", type: "text", text: { body: "hello" } });
+  assert.equal(conversation.mode, "human");
+  assert.equal(sent.length, 0);
+
   await receive({ id: "in_1", from: "919876543210", type: "text", text: { body: "property" } });
   assert.equal(conversation.activeFlowNodeId, "menu");
+  assert.equal(conversation.mode, "ai");
   assert.equal((sent[0]?.interactive as { type?: string })?.type, "list");
 
   await receive({ id: "in_2", from: "919876543210", type: "interactive", interactive: {
