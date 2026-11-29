@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ProviderIntegrationModel } from "../src/models/ProviderIntegration.js";
+import { AutomationModel, AutomationRunModel } from "../src/models/Automation.js";
 import {
+  WhatsAppAgentConfigModel,
+  WhatsAppContactModel,
   WhatsAppConversationModel,
+  WhatsAppCustomAgentModel,
   WhatsAppFlowModel,
+  WhatsAppFormModel,
   WhatsAppMessageModel,
 } from "../src/models/WhatsAppEntities.js";
 import { assertSafePublicUrl } from "../src/utils/safePublicUrl.js";
@@ -24,6 +29,7 @@ import {
 } from "../src/services/whatsappFlowBuilderService.js";
 import {
   executeIncomingEcommerceFlowWebhook,
+  processWhatsAppInboundWebhook,
   processDueWhatsAppFlowDelays,
 } from "../src/services/whatsappWebhookService.js";
 
@@ -260,6 +266,165 @@ test("buildWhatsAppFlowDraftFromPrompt produces positioned multi-branch DAG and 
   assert.ok(turn3.replyText.includes("#1044"));
 });
 
+test("interactive property choice is captured before the numeric budget form", async () => {
+  const nodes: WhatsAppFlowNodeDef[] = [
+    { id: "start", type: "trigger", title: "Property", description: "property" },
+    {
+      id: "properties",
+      type: "message",
+      messageMode: "list",
+      title: "Property menu",
+      description: "Which property interests you?",
+      listButtonText: "Choose Property",
+      listSections: [{ title: "Residences", rows: [
+        { id: "home", title: "2 BHK Smart Homes" },
+        { id: "villa", title: "Independent Villas" },
+      ] }],
+    },
+    { id: "budget", type: "form", title: "Budget", description: "Enter your budget in Lakhs", captureField: "budget", validationType: "number" },
+    { id: "done", type: "message", title: "Done", description: "{{selectedOption}} at INR {{budget}}L" },
+  ];
+  const flow = { nodes, edges: [
+    { from: "start", to: "properties" },
+    { from: "properties", to: "budget" },
+    { from: "budget", to: "done" },
+  ] };
+
+  const menu = await simulateWhatsAppFlowStep("org_test", flow, { messageText: "property" });
+  assert.equal(menu.awaitingNodeId, "properties");
+  assert.equal(menu.listSections?.[0]?.rows.length, 2);
+  assert.ok(!menu.replyText.includes("Enter your budget"));
+
+  const choice = await simulateWhatsAppFlowStep("org_test", flow, {
+    messageText: "Independent Villas", awaitingNodeId: menu.awaitingNodeId, flowCtx: menu.flowCtx,
+  });
+  assert.equal(choice.awaitingNodeId, "budget");
+  assert.equal(choice.flowCtx.selectedOption, "Independent Villas");
+  assert.ok(choice.replyText.includes("Enter your budget"));
+  assert.ok(!choice.replyText.includes("valid number"));
+
+  const existingConversation = await simulateWhatsAppFlowStep("org_test", flow, {
+    messageText: "Independent Villas", awaitingNodeId: "budget", flowCtx: {},
+  });
+  assert.equal(existingConversation.awaitingNodeId, "budget");
+  assert.equal(existingConversation.flowCtx.selectedOption, "Independent Villas");
+  assert.ok(existingConversation.replyText.includes("Enter your budget"));
+  assert.ok(!existingConversation.replyText.includes("valid number"));
+
+  const budget = await simulateWhatsAppFlowStep("org_test", flow, {
+    messageText: "85", awaitingNodeId: choice.awaitingNodeId, flowCtx: choice.flowCtx,
+  });
+  assert.equal(budget.completed, true);
+  assert.equal(budget.flowCtx.budget, "85");
+  assert.ok(budget.replyText.includes("Independent Villas at INR 85L"));
+});
+
+test("live webhook runs an active property flow without an AI agent or AI auto-reply", async (context) => {
+  const sent: Array<Record<string, unknown>> = [];
+  const conversation = {
+    _id: "conversation_live_test",
+    contactName: "Alex",
+    mode: "ai",
+    unreadCount: 0,
+    activeFlowId: "",
+    activeFlowNodeId: "",
+    activeFlowContext: {} as Record<string, string>,
+    save: async () => undefined,
+  };
+  const flow = {
+    _id: "flow_live_test",
+    ownerId: "org_live_test",
+    name: "Property Qualifier",
+    status: "active",
+    triggerType: "keyword",
+    triggerKeyword: "property",
+    phoneNumberId: "phone_live_test",
+    executionCount: 0,
+    nodes: [
+      { id: "start", type: "trigger", title: "Start", description: "property" },
+      { id: "menu", type: "message", messageMode: "list", title: "Homes", description: "Choose a home", listButtonText: "Choose Property",
+        listSections: [{ title: "Residences", rows: [{ id: "villa", title: "Independent Villas" }] }] },
+      { id: "budget", type: "form", title: "Budget", description: "Enter budget in Lakhs", captureField: "budget", validationType: "number" },
+      { id: "done", type: "message", title: "Done", description: "{{selectedOption}}: INR {{budget}}L" },
+    ] as WhatsAppFlowNodeDef[],
+    edges: [{ from: "start", to: "menu" }, { from: "menu", to: "budget" }, { from: "budget", to: "done" }],
+    save: async () => undefined,
+  };
+  const integration = {
+    ownerId: "org_live_test",
+    secretEncrypted: encryptSecret("test_meta_token"),
+  };
+
+  context.mock.method(ProviderIntegrationModel, "findOne", () => ({ select: async () => integration }));
+  context.mock.method(WhatsAppContactModel, "findOneAndUpdate", async () => null);
+  context.mock.method(WhatsAppConversationModel, "findOne", async () => conversation);
+  context.mock.method(WhatsAppMessageModel, "exists", async () => null);
+  context.mock.method(WhatsAppMessageModel, "create", async () => ({}));
+  context.mock.method(WhatsAppMessageModel, "find", () => ({ sort: () => ({ limit: () => ({ select: () => ({ lean: async () => [] }) }) }) }));
+  context.mock.method(WhatsAppMessageModel, "findOne", () => ({ sort: async () => null }));
+  context.mock.method(WhatsAppAgentConfigModel, "findOne", () => {
+    const result = Promise.resolve(null) as Promise<null> & { lean: () => Promise<null> };
+    result.lean = async () => null;
+    return result;
+  });
+  context.mock.method(WhatsAppCustomAgentModel, "find", () => ({ sort: async () => [] }));
+  context.mock.method(AutomationRunModel, "updateMany", async () => ({ modifiedCount: 0 }));
+  context.mock.method(AutomationModel, "find", async () => []);
+  context.mock.method(WhatsAppFlowModel, "exists", async () => ({ _id: flow._id }));
+  context.mock.method(WhatsAppFlowModel, "find", async () => flow.status === "active" ? [flow] : []);
+  context.mock.method(WhatsAppFlowModel, "findOne", async () => flow);
+  context.mock.method(WhatsAppFlowModel, "updateOne", async () => ({}));
+  context.mock.method(WhatsAppFormModel, "findOne", async () => null);
+  context.mock.method(globalThis, "fetch", async (_url: URL | RequestInfo, init?: RequestInit) => {
+    sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return new Response(JSON.stringify({ messages: [{ id: `sent_${sent.length}` }] }), { status: 200 });
+  });
+
+  const receive = async (message: Record<string, unknown>) => processWhatsAppInboundWebhook({
+    object: "whatsapp_business_account",
+    entry: [{ id: "waba_live_test", changes: [{ field: "messages", value: {
+      metadata: { phone_number_id: "phone_live_test" },
+      messages: [message],
+    } }] }],
+  });
+  await receive({ id: "in_1", from: "919876543210", type: "text", text: { body: "property" } });
+  assert.equal(conversation.activeFlowNodeId, "menu");
+  assert.equal((sent[0]?.interactive as { type?: string })?.type, "list");
+
+  await receive({ id: "in_2", from: "919876543210", type: "interactive", interactive: {
+    type: "list_reply", list_reply: { id: "villa", title: "Independent Villas" },
+  } });
+  assert.equal(conversation.activeFlowNodeId, "budget");
+  assert.equal(conversation.activeFlowContext.selectedOption, "Independent Villas");
+  assert.match(String((sent[1]?.text as { body?: string })?.body), /Enter budget in Lakhs/);
+
+  await receive({ id: "in_3", from: "919876543210", type: "text", text: { body: "85" } });
+  assert.equal(conversation.activeFlowNodeId, "");
+  assert.match(String((sent[2]?.text as { body?: string })?.body), /Independent Villas: INR 85L/);
+
+  // Conversations started before this fix may still be waiting at the form.
+  conversation.activeFlowId = flow._id;
+  conversation.activeFlowNodeId = "budget";
+  conversation.activeFlowContext = {};
+  await receive({ id: "in_4", from: "919876543210", type: "interactive", interactive: {
+    type: "list_reply", list_reply: { id: "villa", title: "Independent Villas" },
+  } });
+  assert.equal(conversation.activeFlowNodeId, "budget");
+  assert.equal(conversation.activeFlowContext.selectedOption, "Independent Villas");
+  assert.match(String((sent[3]?.text as { body?: string })?.body), /Enter budget in Lakhs/);
+
+  flow.status = "draft";
+  conversation.activeFlowId = flow._id;
+  conversation.activeFlowNodeId = "menu";
+  conversation.activeFlowContext = { _previewFlow: "true" };
+  await receive({ id: "in_5", from: "919876543210", type: "interactive", interactive: {
+    type: "list_reply", list_reply: { id: "villa", title: "Independent Villas" },
+  } });
+  assert.equal(conversation.activeFlowNodeId, "budget");
+  assert.equal(conversation.activeFlowContext._previewFlow, "true");
+  assert.match(String((sent[4]?.text as { body?: string })?.body), /Enter budget in Lakhs/);
+});
+
 test("executeIncomingEcommerceFlowWebhook verifies secret and dispatches Meta WhatsApp message", async (context) => {
   let savedFlowExecs = 0;
   const mockFlowDoc = {
@@ -279,7 +444,7 @@ test("executeIncomingEcommerceFlowWebhook verifies secret and dispatches Meta Wh
         title: "Shipped Update",
         description: "Hi {{name}}, order {{orderNumber}} ({{orderTotal}}) shipped! Track: {{trackingUrl}}",
       },
-    ],
+    ] as WhatsAppFlowNodeDef[],
     edges: [{ from: "t1", to: "m1" }],
     save: async () => {
       savedFlowExecs = mockFlowDoc.executionCount;
@@ -311,12 +476,12 @@ test("executeIncomingEcommerceFlowWebhook verifies secret and dispatches Meta Wh
       sort: async () => [waDoc],
     }),
   }));
-  context.mock.method(WhatsAppConversationModel, "findOne", async () => null);
-  context.mock.method(WhatsAppConversationModel, "create", async (doc: Record<string, unknown>) => ({
-    _id: "conv_1",
-    ...doc,
-    save: async () => {},
-  }));
+  let previewConversation: (Record<string, unknown> & { mode: string; save: () => Promise<void> }) | null = null;
+  context.mock.method(WhatsAppConversationModel, "findOne", async () => previewConversation);
+  context.mock.method(WhatsAppConversationModel, "create", async (doc: Record<string, unknown>) => {
+    previewConversation = { _id: "conv_1", mode: "ai", ...doc, save: async () => {} };
+    return previewConversation;
+  });
   context.mock.method(WhatsAppMessageModel, "create", async (doc: Record<string, unknown>) => doc);
 
   let sentPayload: Record<string, unknown> = {};
@@ -345,6 +510,45 @@ test("executeIncomingEcommerceFlowWebhook verifies secret and dispatches Meta Wh
   assert.equal(savedFlowExecs, 3);
   assert.ok(String((sentPayload.text as { body?: string })?.body || "").includes("Hi Rohan, order #4402"));
   assert.ok(String((sentPayload.text as { body?: string })?.body || "").includes("https://track.example.com/4402"));
+
+  mockFlowDoc.nodes = [
+    { id: "t1", type: "trigger", title: "Start", description: "hello" },
+    { id: "intro", type: "message", title: "Welcome", description: "Welcome to the flow." },
+    { id: "menu", type: "message", messageMode: "buttons", title: "Choose", description: "What would you like?", buttons: ["Book Visit", "Get Details"] },
+    { id: "form", type: "form", title: "Details", description: "Tell us more." },
+  ];
+  mockFlowDoc.edges = [
+    { from: "t1", to: "intro" },
+    { from: "intro", to: "menu" },
+    { from: "menu", to: "form" },
+  ];
+  if (previewConversation) previewConversation.mode = "human";
+  const interactive = await executeIncomingEcommerceFlowWebhook({
+    flowId: "flow_wh_1",
+    rawBody: Buffer.from(JSON.stringify({ phone: "+919876543210", customer_name: "Rohan" })),
+    headerSecret: "sec_123456",
+    resetConversationMode: true,
+  });
+  assert.equal(interactive.awaitingNodeId, "menu");
+  assert.equal(previewConversation?.mode, "ai");
+  assert.equal(sentPayload.type, "interactive");
+  assert.equal((sentPayload.interactive as { type?: string })?.type, "button");
+  assert.equal(((sentPayload.interactive as { action?: { buttons?: unknown[] } })?.action?.buttons || []).length, 2);
+
+  mockFlowDoc.status = "draft";
+  await assert.rejects(() => executeIncomingEcommerceFlowWebhook({
+    flowId: "flow_wh_1",
+    rawBody: Buffer.from(JSON.stringify({ phone: "+919876543210" })),
+    headerSecret: "sec_123456",
+  }), { message: /paused or draft/ });
+  const draftPreview = await executeIncomingEcommerceFlowWebhook({
+    flowId: "flow_wh_1",
+    rawBody: Buffer.from(JSON.stringify({ phone: "+919876543210" })),
+    headerSecret: "sec_123456",
+    allowDraftPreview: true,
+  });
+  assert.equal(draftPreview.awaitingNodeId, "menu");
+  assert.equal((previewConversation?.activeFlowContext as Record<string, string>)?._previewFlow, "true");
 });
 
 test("buildWhatsAppSendOptionsForMessage serializes interactive list, cta_url, and template payloads", () => {
@@ -377,6 +581,19 @@ test("buildWhatsAppSendOptionsForMessage serializes interactive list, cta_url, a
   assert.equal(listBuilt.sendOptions.interactive?.type, "list");
   assert.equal(listBuilt.sendOptions.interactive?.action.button, "Pick Slot");
   assert.equal(listBuilt.sendOptions.interactive?.action.sections?.[0]?.rows[0]?.title, "Cardiology");
+
+  const longButtonBuilt = buildWhatsAppSendOptionsForMessage({
+    bodyText: `${"Intro text. ".repeat(110)}Choose an option:`,
+    primaryMessageNode: { id: "m_buttons", type: "message", title: "Menu", description: "Choose an option", messageMode: "buttons" },
+    buttonOptions: [{ id: "yes", title: "Yes" }, { id: "no", title: "No" }],
+    flowCtx: {},
+    contactName: "Neha",
+    contactPhone: "+919876543210",
+    inboundText: "hi",
+  });
+  assert.equal(longButtonBuilt.sendOptions.interactive?.type, "button");
+  assert.equal(longButtonBuilt.sendOptions.interactive?.body.text.length, 1024);
+  assert.ok(longButtonBuilt.sendOptions.interactive?.body.text.endsWith("Choose an option:"));
 
   const ctaBuilt = buildWhatsAppSendOptionsForMessage({
     bodyText: "Track your order",

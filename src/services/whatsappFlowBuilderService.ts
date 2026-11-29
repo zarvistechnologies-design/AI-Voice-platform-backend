@@ -573,14 +573,14 @@ export function buildWhatsAppSendOptionsForMessage(params: {
     }
   }
 
-  if (params.buttonOptions.length > 0 && params.buttonOptions.length <= 3 && params.bodyText.length <= 1024) {
+  if (params.buttonOptions.length > 0 && params.buttonOptions.length <= 3) {
     return {
       sendOptions: {
         type: "interactive",
         interactive: {
           type: "button",
           ...(headerText ? { header: { type: "text", text: headerText } } : {}),
-          body: { text: params.bodyText },
+          body: { text: params.bodyText.slice(-1024) },
           ...(footerText ? { footer: { text: footerText } } : {}),
           action: {
             buttons: params.buttonOptions.map((b) => ({ type: "reply", reply: b })),
@@ -1330,6 +1330,35 @@ export function nextFlowNodeAfter(
   return idx >= 0 && idx + 1 < nodes.length ? nodes[idx + 1] : undefined;
 }
 
+export function isFlowChoiceMessage(node: WhatsAppFlowNodeDef | undefined, buttonCount = 0): boolean {
+  if (node?.type !== "message") return false;
+  return (node.messageMode === "list" &&
+    (node.listSections || []).some((section) => section.rows?.length > 0)) ||
+    buttonCount > 0 ||
+    (node.buttons || []).length > 0;
+}
+
+export function findChoiceBeforeForm(
+  nodes: WhatsAppFlowNodeDef[],
+  edges: WhatsAppFlowEdgeDef[],
+  formId: string,
+  replyText: string,
+): string | undefined {
+  const normalized = replyText.trim().toLowerCase();
+  if (!normalized) return undefined;
+  for (const edge of edges.filter((candidate) => candidate.to === formId)) {
+    const message = nodes.find((node) => node.id === edge.from);
+    if (!message || !isFlowChoiceMessage(message)) continue;
+    const options = [
+      ...(message.buttons || []),
+      ...(message.listSections || []).flatMap((section) =>
+        (section.rows || []).flatMap((row) => [row.id, row.title])),
+    ];
+    if (options.some((option) => String(option).trim().toLowerCase() === normalized)) return message.id;
+  }
+  return undefined;
+}
+
 export async function simulateWhatsAppFlowStep(
   ownerId: string,
   flow: {
@@ -1362,16 +1391,36 @@ export async function simulateWhatsAppFlowStep(
   let validationRetryMsg = "";
 
   if (input.awaitingNodeId && currentNode) {
-    if (currentNode.type === "form") {
+    if (currentNode.type === "message") {
+      flowCtx[`choice_${currentNode.id}`] = content;
+      flowCtx.selectedOption = content;
+      traceSteps.push({
+        nodeId: currentNode.id,
+        nodeType: "message",
+        title: currentNode.title,
+        outcome: `Selected option: "${content}"`,
+      });
+      currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id, content);
+      if (currentNode?.type === "condition" && !isNonWaitingConditionNode(currentNode)) {
+        flowCtx[`choice_${currentNode.id}`] = content;
+        currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id, content);
+      }
+    } else if (currentNode.type === "form") {
       const check = validateFormInput(currentNode, content);
       if (!check.valid) {
-        validationRetryMsg = check.errorMessage;
-        traceSteps.push({
-          nodeId: currentNode.id,
-          nodeType: currentNode.type,
-          title: currentNode.title,
-          outcome: `Validation failed (${currentNode.validationType || "format"}): re-prompted customer`,
-        });
+        const priorChoiceId = findChoiceBeforeForm(nodes, edges, currentNode.id, content);
+        if (priorChoiceId) {
+          flowCtx[`choice_${priorChoiceId}`] = content;
+          flowCtx.selectedOption = content;
+        } else {
+          validationRetryMsg = check.errorMessage;
+          traceSteps.push({
+            nodeId: currentNode.id,
+            nodeType: currentNode.type,
+            title: currentNode.title,
+            outcome: `Validation failed (${currentNode.validationType || "format"}): re-prompted customer`,
+          });
+        }
       } else {
         flowCtx[`form_${currentNode.id}`] = check.normalized;
         const captureVar = String(currentNode.captureField || "").trim().replace(/[^A-Za-z0-9_]/g, "");
@@ -1442,7 +1491,9 @@ export async function simulateWhatsAppFlowStep(
     const lowerNodeText = nodeText.toLowerCase();
 
     if (currentNode.type === "message") {
-      if (!primaryMessageNode) primaryMessageNode = currentNode;
+      if (!primaryMessageNode || (currentNode.messageMode && currentNode.messageMode !== "text") || (currentNode.buttons || []).length > 0) {
+        primaryMessageNode = currentNode;
+      }
       const msgText = applyWhatsAppFlowVariables(
         String(currentNode.description || currentNode.title || "").trim(),
         flowCtx,
@@ -1492,6 +1543,19 @@ export async function simulateWhatsAppFlowStep(
       });
 
       const upcoming = nextFlowNodeAfter(nodes, edges, currentNode.id);
+      if (isFlowChoiceMessage(currentNode, buttonOptions.length) &&
+        !(upcoming?.type === "condition" && !isNonWaitingConditionNode(upcoming))) {
+        awaitingNodeId = currentNode.id || "";
+        awaitingNodeType = "message";
+        awaitingNodeTitle = currentNode.title || "";
+        traceSteps.push({
+          nodeId: currentNode.id,
+          nodeType: "message",
+          title: currentNode.title,
+          outcome: "Waiting for customer to select an option",
+        });
+        break;
+      }
       const waitsForCustomer =
         upcoming?.type === "form" ||
         upcoming?.type === "delay" ||

@@ -50,6 +50,7 @@ import {
   rotateWhatsAppFlowSecret,
   generateWhatsAppFlowDraftHandler,
   simulateWhatsAppFlowHandler,
+  sendWhatsAppFlowPhonePreview,
   testFlowApiNodeHandler,
   registerStoreWebhooksForFlowHandler,
   listEcommerceStoresHandler,
@@ -123,6 +124,7 @@ whatsappRouter.get("/flows", asyncHandler(listWhatsAppFlows));
 whatsappRouter.post("/flows", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(saveWhatsAppFlow));
 whatsappRouter.post("/flows/ai-draft", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(generateWhatsAppFlowDraftHandler));
 whatsappRouter.post("/flows/simulate", requireWhiteLabelWriteAccess, asyncHandler(simulateWhatsAppFlowHandler));
+whatsappRouter.post("/flows/:id/test-phone", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(sendWhatsAppFlowPhonePreview));
 whatsappRouter.post("/flows/test-api-step", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(testFlowApiNodeHandler));
 whatsappRouter.post("/flows/:id/duplicate", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(duplicateWhatsAppFlow));
 whatsappRouter.post("/flows/:id/rotate-secret", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(rotateWhatsAppFlowSecret));

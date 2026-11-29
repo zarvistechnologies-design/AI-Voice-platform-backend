@@ -11,6 +11,8 @@ import {
   computeDelayMs,
   executeTwoWayApiNode,
   extractFlowButtonOptions,
+  findChoiceBeforeForm,
+  isFlowChoiceMessage,
   isNonWaitingConditionNode,
   nextFlowNodeAfter,
   substituteFlowPlaceholders,
@@ -762,8 +764,16 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
               const effectiveAutoReply = activeCustomAgent
                 ? activeCustomAgent.autoReply !== false
                 : Boolean(agentConfig?.autoReply);
+              const aiAutoReplyEnabled = masterEnabled && effectiveAutoReply && Boolean(activeCustomAgent || agentConfig);
+              const hasPreviewFlow = Boolean(conversation.activeFlowId &&
+                (conversation.activeFlowContext as Record<string, string> | undefined)?._previewFlow === "true");
+              const hasActiveVisualFlow = !aiAutoReplyEnabled && (hasPreviewFlow || Boolean(await WhatsAppFlowModel.exists({
+                ownerId,
+                status: "active",
+                $or: [{ phoneNumberId: "" }, { phoneNumberId }, { phoneNumberId: { $exists: false } }],
+              })));
 
-              if (masterEnabled && effectiveAutoReply && (activeCustomAgent || agentConfig)) {
+              if (aiAutoReplyEnabled || hasActiveVisualFlow) {
                 // 4a. Check for Human Handover Transfer Keywords
                 const rawTransferKeywords =
                   activeCustomAgent?.transferKeywords?.length
@@ -772,7 +782,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                 const transferKeywords = rawTransferKeywords.map((k) =>
                   String(k).trim().toLowerCase(),
                 );
-                const isTransfer = transferKeywords.some(
+                const isTransfer = aiAutoReplyEnabled && transferKeywords.some(
                   (kw) => kw.length > 0 && lowerContent.includes(kw),
                 );
 
@@ -857,8 +867,16 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                   status: "active",
                   $or: [{ phoneNumberId: "" }, { phoneNumberId: phoneNumberId }, { phoneNumberId: { $exists: false } }],
                 });
+                const previewFlow = conversation.activeFlowId &&
+                  (conversation.activeFlowContext as Record<string, string> | undefined)?._previewFlow === "true"
+                  ? await WhatsAppFlowModel.findOne({
+                      _id: conversation.activeFlowId,
+                      ownerId,
+                      $or: [{ phoneNumberId: "" }, { phoneNumberId: phoneNumberId }, { phoneNumberId: { $exists: false } }],
+                    })
+                  : null;
                 const resumedFlow = conversation.activeFlowId
-                  ? activeFlows.find((f) => String(f._id) === conversation.activeFlowId)
+                  ? activeFlows.find((f) => String(f._id) === conversation.activeFlowId) || previewFlow || undefined
                   : undefined;
                 const matchedFlow =
                   resumedFlow ||
@@ -920,20 +938,37 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
 
                   // If resuming on a waiting form, delay, or condition node, capture response & advance
                   if (resumedFlow && currentNode && (
+                    currentNode.type === "message" ||
                     currentNode.type === "form" ||
                     currentNode.type === "delay" ||
                     (currentNode.type === "condition" && !isNonWaitingConditionNode(currentNode))
                   )) {
-                    if (currentNode.type === "delay") {
+                    if (currentNode.type === "message") {
+                      touchedNodeIds.add(currentNode.id);
+                      flowCtx[`choice_${currentNode.id}`] = content;
+                      flowCtx.selectedOption = content;
+                      currentNode = nextNodeAfter(currentNode.id, content);
+                      if (currentNode?.type === "condition" && !isNonWaitingConditionNode(currentNode)) {
+                        touchedNodeIds.add(currentNode.id);
+                        flowCtx[`choice_${currentNode.id}`] = content;
+                        currentNode = nextNodeAfter(currentNode.id, content);
+                      }
+                    } else if (currentNode.type === "delay") {
                       touchedNodeIds.add(currentNode.id);
                       currentNode = nextNodeAfter(currentNode.id, content);
                     } else if (currentNode.type === "form") {
                       const validation = validateFormInput(currentNode, content);
                       if (!validation.valid) {
-                        formValidationFailed = true;
-                        replySegments.push(`⚠️ ${validation.errorMessage}`);
-                        awaitingNextReplyNodeId = currentNode.id || "";
-                        currentNode = undefined;
+                        const priorChoiceId = findChoiceBeforeForm(nodes, edges, currentNode.id, content);
+                        if (priorChoiceId) {
+                          flowCtx[`choice_${priorChoiceId}`] = content;
+                          flowCtx.selectedOption = content;
+                        } else {
+                          formValidationFailed = true;
+                          replySegments.push(`⚠️ ${validation.errorMessage}`);
+                          awaitingNextReplyNodeId = currentNode.id || "";
+                          currentNode = undefined;
+                        }
                       } else {
                         touchedNodeIds.add(currentNode.id);
                         flowCtx[`form_${currentNode.id || "step"}`] = validation.normalized;
@@ -1020,7 +1055,9 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     const lowerNodeText = nodeText.toLowerCase();
 
                     if (currentNode.type === "message") {
-                      if (!primaryMessageNode) primaryMessageNode = currentNode;
+                      if (!primaryMessageNode || (currentNode.messageMode && currentNode.messageMode !== "text") || (currentNode.buttons || []).length > 0) {
+                        primaryMessageNode = currentNode;
+                      }
                       const msgText = substituteFlowPlaceholders(
                         String(currentNode.description || currentNode.title || "").trim(),
                         flowCtx,
@@ -1045,6 +1082,11 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                       }
                       if (msgText) replySegments.push(msgText);
                       const upcoming = nextNodeAfter(currentNode.id);
+                      if (isFlowChoiceMessage(currentNode, buttonOptions.length) &&
+                        !(upcoming?.type === "condition" && !isNonWaitingConditionNode(upcoming))) {
+                        awaitingNextReplyNodeId = currentNode.id || "";
+                        break;
+                      }
                       const waitsForCustomer = upcoming?.type === "form" || upcoming?.type === "delay" || (
                         upcoming?.type === "condition" && !isNonWaitingConditionNode(upcoming)
                       );
@@ -1199,6 +1241,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                 }
 
                 // 4c. Production Multi-Turn Conversational AI Auto-Reply
+                if (!aiAutoReplyEnabled) continue;
                 const resolvedWelcome =
                   activeCustomAgent?.welcomeMessage || agentConfig?.welcomeMessage || "";
                 const resolvedSenderLabel =
@@ -1682,6 +1725,8 @@ async function executeFlowActionStep(params: {
 export async function executeIncomingEcommerceFlowWebhook(params: {
   flowId: string;
   rawBody: Buffer;
+  resetConversationMode?: boolean;
+  allowDraftPreview?: boolean;
   headerSecret?: string;
   querySecret?: string;
   shopifyHmac?: string;
@@ -1691,7 +1736,7 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
   if (!flow) {
     throw new HttpError(404, "WhatsApp flow was not found.");
   }
-  if (flow.status !== "active") {
+  if (flow.status !== "active" && !params.allowDraftPreview) {
     throw new HttpError(409, "This WhatsApp flow is currently paused or draft. Activate it before triggering webhooks.");
   }
 
@@ -1803,6 +1848,7 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
     couponCode: pickNested(payload, "coupon_code") || pickNested(payload, "couponCode") || "SAVE10",
     itemsSummary,
   });
+  if (params.allowDraftPreview && flow.status !== "active") flowCtx._previewFlow = "true";
 
   let conversation = await findWhatsAppConversationForLine(flow.ownerId, phone, connectedWaba.phoneNumberId);
   if (!conversation) {
@@ -1836,7 +1882,9 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
   for (let hop = 0; hop < 12 && currentNode; hop += 1) {
     if (currentNode.id) touchedNodeIds.add(currentNode.id);
     if (currentNode.type === "message") {
-      if (!primaryMessageNode) primaryMessageNode = currentNode;
+      if (!primaryMessageNode || (currentNode.messageMode && currentNode.messageMode !== "text") || (currentNode.buttons || []).length > 0) {
+        primaryMessageNode = currentNode;
+      }
       const msgText = substituteFlowPlaceholders(
         String(currentNode.description || currentNode.title || "").trim(),
         flowCtx,
@@ -1856,6 +1904,11 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
       }
       if (msgText) replySegments.push(msgText);
       const upcoming = nextFlowNodeAfter(nodes, edges, currentNode.id);
+      if (isFlowChoiceMessage(currentNode, buttonOptions.length) &&
+        !(upcoming?.type === "condition" && !isNonWaitingConditionNode(upcoming))) {
+        awaitingNextReplyNodeId = currentNode.id || "";
+        break;
+      }
       if (upcoming && (upcoming.type === "form" || upcoming.type === "delay" || (upcoming.type === "condition" && !isNonWaitingConditionNode(upcoming)))) {
         awaitingNextReplyNodeId = upcoming.id || "";
         if (upcoming.type === "delay") {
@@ -1959,6 +2012,7 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
   conversation.flowResumeAt = scheduledResumeAt;
   conversation.flowWaitCancelOnReply = scheduledCancelOnReply;
   if (switchToHuman) conversation.mode = "human";
+  else if (params.resetConversationMode) conversation.mode = "ai";
   conversation.lastMessageText = finalMessage;
   conversation.lastMessageTimestamp = new Date();
   await conversation.save();
@@ -2047,7 +2101,9 @@ export async function processDueWhatsAppFlowDelays(limit = 50): Promise<{ proces
         for (let hop = 0; hop < 12 && currentNode; hop += 1) {
           if (currentNode.id) touchedNodeIds.add(currentNode.id);
           if (currentNode.type === "message") {
-            if (!primaryMessageNode) primaryMessageNode = currentNode;
+            if (!primaryMessageNode || (currentNode.messageMode && currentNode.messageMode !== "text") || (currentNode.buttons || []).length > 0) {
+              primaryMessageNode = currentNode;
+            }
             const msgText = substituteFlowPlaceholders(
               String(currentNode.description || currentNode.title || "").trim(),
               flowCtx,

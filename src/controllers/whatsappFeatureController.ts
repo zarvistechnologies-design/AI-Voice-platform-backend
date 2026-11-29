@@ -1632,6 +1632,27 @@ export async function simulateWhatsAppFlowHandler(request: AuthenticatedRequest,
   response.status(200).json({ ok: true, simulation });
 }
 
+export async function sendWhatsAppFlowPhonePreview(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const flow = await WhatsAppFlowModel.findOne({ _id: request.params.id, ownerId });
+  if (!flow) throw new HttpError(404, "Flow not found.");
+
+  const phone = cleanPhoneNumber(String(request.body?.phone || ""));
+  if (phone.replace(/\D/g, "").length < 10) {
+    throw new HttpError(400, "Enter a valid WhatsApp recipient number with country code.");
+  }
+  const customerName = String(request.body?.customerName || "Customer").trim().slice(0, 80) || "Customer";
+  const rawBody = Buffer.from(JSON.stringify({ phone, customer_name: customerName }));
+  const result = await executeIncomingEcommerceFlowWebhook({
+    flowId: String(flow._id),
+    rawBody,
+    headerSecret: flow.webhookSecret || "",
+    resetConversationMode: true,
+    allowDraftPreview: true,
+  });
+  response.status(200).json({ ok: true, ...result });
+}
+
 export async function testFlowApiNodeHandler(request: AuthenticatedRequest, response: Response) {
   orgId(request);
   const { node, sampleCtx } = request.body || {};
