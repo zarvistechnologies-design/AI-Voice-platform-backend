@@ -316,8 +316,13 @@ export async function uploadWhatsAppTemplateHeaderSample(
   const initData = (await initResponse.json().catch(() => ({}))) as { id?: string; error?: { message?: string } };
   if (!initResponse.ok || !initData.id) throw new HttpError(initResponse.status || 502, initData.error?.message || "Meta could not start the media upload.");
 
-  // Preserve signed portions of Meta's session ID by encoding the complete ID.
-  const uploadResponse = await fetch(`${GRAPH_BASE_URL}/${env.whatsappApiVersion}/${encodeURIComponent(initData.id)}`, {
+  // Meta returns the signature as a URL query (`upload:<session>?sig=...`).
+  // Keep that signature in the query string; encoding the entire opaque ID
+  // makes Graph treat `%3Fsig=...` as part of the object ID and rejects it.
+  const [uploadSessionId, ...signatureParts] = initData.id.split("?");
+  const uploadUrl = new URL(`${GRAPH_BASE_URL}/${env.whatsappApiVersion}/${uploadSessionId}`);
+  if (signatureParts.length > 0) uploadUrl.search = signatureParts.join("?");
+  const uploadResponse = await fetch(uploadUrl, {
     method: "POST",
     headers: {
       Authorization: `OAuth ${accessToken}`,
