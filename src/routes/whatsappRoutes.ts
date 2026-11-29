@@ -46,6 +46,16 @@ import {
   listWhatsAppFlows,
   saveWhatsAppFlow,
   deleteWhatsAppFlow,
+  duplicateWhatsAppFlow,
+  rotateWhatsAppFlowSecret,
+  generateWhatsAppFlowDraftHandler,
+  simulateWhatsAppFlowHandler,
+  testFlowApiNodeHandler,
+  registerStoreWebhooksForFlowHandler,
+  listEcommerceStoresHandler,
+  connectEcommerceStoreHandler,
+  disconnectEcommerceStoreHandler,
+  previewEcommerceStoreHandler,
 } from "../controllers/whatsappFeatureController.js";
 
 export const whatsappRouter = Router();
@@ -111,5 +121,17 @@ whatsappRouter.get("/forms/:formId/submissions", asyncHandler(getWhatsAppFormSub
 // 7. Flow Maker
 whatsappRouter.get("/flows", asyncHandler(listWhatsAppFlows));
 whatsappRouter.post("/flows", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(saveWhatsAppFlow));
+whatsappRouter.post("/flows/ai-draft", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(generateWhatsAppFlowDraftHandler));
+whatsappRouter.post("/flows/simulate", requireWhiteLabelWriteAccess, asyncHandler(simulateWhatsAppFlowHandler));
+whatsappRouter.post("/flows/test-api-step", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(testFlowApiNodeHandler));
+whatsappRouter.post("/flows/:id/duplicate", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(duplicateWhatsAppFlow));
+whatsappRouter.post("/flows/:id/rotate-secret", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(rotateWhatsAppFlowSecret));
+whatsappRouter.post("/flows/:id/register-store-webhooks", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(registerStoreWebhooksForFlowHandler));
 whatsappRouter.delete("/flows/:id", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(deleteWhatsAppFlow));
+
+// 8. E-Commerce Integrations Hub (Shopify, WooCommerce, Custom Store API)
+whatsappRouter.get("/ecommerce/stores", asyncHandler(listEcommerceStoresHandler));
+whatsappRouter.post("/ecommerce/stores/connect", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(connectEcommerceStoreHandler));
+whatsappRouter.get("/ecommerce/stores/:provider/preview", asyncHandler(previewEcommerceStoreHandler));
+whatsappRouter.delete("/ecommerce/stores/:provider", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(disconnectEcommerceStoreHandler));
 

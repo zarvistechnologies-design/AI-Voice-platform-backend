@@ -25,6 +25,14 @@ export type RawWebhookMessage = {
   video?: { caption?: string; id?: string; mime_type?: string };
   sticker?: { id?: string; mime_type?: string };
   location?: { latitude?: number; longitude?: number; name?: string; address?: string };
+  referral?: {
+    source_url?: string;
+    source_id?: string;
+    source_type?: string;
+    headline?: string;
+    body?: string;
+    ctwa_clid?: string;
+  };
   edit?: { original_message_id?: string; message?: RawWebhookMessage };
   revoke?: { original_message_id?: string };
 };

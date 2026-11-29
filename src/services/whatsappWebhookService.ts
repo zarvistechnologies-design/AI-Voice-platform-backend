@@ -1,8 +1,23 @@
-import { randomInt } from "node:crypto";
+import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { ProviderIntegrationModel } from "../models/ProviderIntegration.js";
 import { ContactSuppressionModel } from "../models/ContactSuppression.js";
+import { HttpError } from "../utils/httpError.js";
+import { assertSafePublicUrl } from "../utils/safePublicUrl.js";
 import { decryptSecret } from "../utils/secretCrypto.js";
 import { cleanPhoneNumber, sendWhatsAppMessage } from "./whatsappService.js";
+import { fetchEcommerceCatalog, lookupEcommerceOrder } from "./ecommerceIntegrationService.js";
+import {
+  buildWhatsAppSendOptionsForMessage,
+  computeDelayMs,
+  executeTwoWayApiNode,
+  extractFlowButtonOptions,
+  isNonWaitingConditionNode,
+  nextFlowNodeAfter,
+  substituteFlowPlaceholders,
+  validateFormInput,
+  type WhatsAppFlowEdgeData,
+  type WhatsAppFlowNodeData,
+} from "./whatsappFlowBuilderService.js";
 import {
   createDedupedWhatsAppMessage,
   extractWhatsAppMediaInfo,
@@ -23,6 +38,7 @@ import { matchAgentHandoffRule } from "../controllers/whatsappFeatureController.
 import {
   createSupportCaseForContact,
   generateWhatsAppAiReply,
+  getConnectedWhatsAppForOrg,
   initiateVoiceCallForWhatsAppContact,
   lookupSupportCasesForPhone,
 } from "./whatsappProductionService.js";
@@ -831,6 +847,11 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                 }
 
                 // 4b. Check for Resumed or Newly Triggered Visual Flow Maker Workflow
+                const referralAdId = String(msg.referral?.source_id || "").trim();
+                const referralHeadline = String(msg.referral?.headline || "").trim();
+                const referralCtwaClid = String(msg.referral?.ctwa_clid || "").trim();
+                const hasCtwaReferral = Boolean(msg.referral && (referralCtwaClid || referralAdId || msg.referral.source_type === "ad"));
+
                 const activeFlows = await WhatsAppFlowModel.find({
                   ownerId,
                   status: "active",
@@ -841,12 +862,27 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                   : undefined;
                 const matchedFlow =
                   resumedFlow ||
-                  activeFlows.find(
-                    (flow) =>
-                      (!flow.phoneNumberId || flow.phoneNumberId === phoneNumberId) &&
-                      flow.triggerKeyword &&
-                      lowerContent.includes(flow.triggerKeyword.toLowerCase()),
-                  );
+                  activeFlows.find((flow) => {
+                    if (flow.phoneNumberId && flow.phoneNumberId !== phoneNumberId) return false;
+                    if (flow.triggerType === "ctwa_ad") {
+                      if (!hasCtwaReferral) return false;
+                      const adFilter = String(flow.triggerKeyword || "").trim().toLowerCase();
+                      if (!adFilter) return true;
+                      return (
+                        referralAdId.toLowerCase().includes(adFilter) ||
+                        referralHeadline.toLowerCase().includes(adFilter) ||
+                        lowerContent.includes(adFilter)
+                      );
+                    }
+                    if (flow.triggerType === "any_message") return true;
+                    if (flow.triggerType === "new_contact" && isNewConversation) return true;
+                    if (!flow.triggerKeyword) return false;
+                    const keywords = String(flow.triggerKeyword)
+                      .split(",")
+                      .map((kw) => kw.trim().toLowerCase())
+                      .filter(Boolean);
+                    return keywords.some((kw) => lowerContent.includes(kw));
+                  });
 
                 if (matchedFlow) {
                   if (!resumedFlow) {
@@ -854,56 +890,12 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     await matchedFlow.save();
                   }
 
-                  const nodes = (Array.isArray(matchedFlow.nodes) ? matchedFlow.nodes : []) as Array<{
-                    id?: string;
-                    type?: string;
-                    title?: string;
-                    description?: string;
-                    mediaType?: "image" | "document";
-                    mediaUrl?: string;
-                    buttons?: string[];
-                    conditionMode?: "reply" | "case_status" | "case_priority";
-                    caseAction?: "create" | "lookup" | "update_status" | "escalate";
-                    caseSlaMinutes?: number;
-                    caseSubject?: string;
-                    caseCategory?: string;
-                    casePriority?: "low" | "medium" | "high" | "urgent";
-                    caseStatus?: "open" | "in_progress" | "resolved";
-                  }>;
-                  const edges = (Array.isArray(matchedFlow.edges) ? matchedFlow.edges : []) as Array<{
-                    from?: string;
-                    to?: string;
-                    caseLabel?: string;
-                    matchKeywords?: string;
-                  }>;
+                  const nodes = (Array.isArray(matchedFlow.nodes) ? matchedFlow.nodes : []) as WhatsAppFlowNodeData[];
+                  const edges = (Array.isArray(matchedFlow.edges) ? matchedFlow.edges : []) as WhatsAppFlowEdgeData[];
+                  const touchedNodeIds = new Set<string>();
 
-                  const nextNodeAfter = (currentId?: string, replyText?: string) => {
-                    if (!currentId) return undefined;
-                    const outgoing = edges.filter((e) => e.from === currentId);
-                    if (outgoing.length > 0) {
-                      if (replyText && outgoing.length > 1) {
-                        const normalizedReply = replyText.trim().toLowerCase();
-                        const matchedEdge = outgoing.find((e) => {
-                          const kwList = String(e.matchKeywords || e.caseLabel || "")
-                            .split(",")
-                            .map((k) => k.trim().toLowerCase())
-                            .filter((k) => k && k !== "default" && k !== "else");
-                          return kwList.some((kw) => normalizedReply === kw || normalizedReply.includes(kw));
-                        });
-                        if (matchedEdge?.to) return nodes.find((n) => n.id === matchedEdge.to);
-
-                        const fallbackEdge = outgoing.find((e) => {
-                          const kw = String(e.matchKeywords || e.caseLabel || "").trim().toLowerCase();
-                          return kw === "default" || kw === "else" || kw === "*";
-                        });
-                        if (fallbackEdge?.to) return nodes.find((n) => n.id === fallbackEdge.to);
-                      }
-                      const firstTarget = outgoing[0]?.to;
-                      if (firstTarget) return nodes.find((n) => n.id === firstTarget);
-                    }
-                    const idx = nodes.findIndex((n) => n.id === currentId);
-                    return idx >= 0 && idx + 1 < nodes.length ? nodes[idx + 1] : undefined;
-                  };
+                  const nextNodeAfter = (currentId?: string, replyText?: string) =>
+                    nextFlowNodeAfter(nodes, edges, currentId, replyText);
 
                   let currentNode = resumedFlow && conversation.activeFlowNodeId
                     ? nodes.find((n) => n.id === conversation.activeFlowNodeId)
@@ -911,125 +903,136 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
 
                   const flowCtx: Record<string, string> = {
                     ...((conversation.activeFlowContext as Record<string, string> | undefined) || {}),
+                    ...(referralAdId ? { adSourceId: referralAdId } : {}),
+                    ...(referralHeadline ? { adHeadline: referralHeadline } : {}),
+                    ...(referralCtwaClid ? { ctwaClid: referralCtwaClid } : {}),
                   };
 
-                  // If resuming on a waiting form or condition node, capture user response & advance
+                  const replySegments: string[] = [];
+                  let awaitingNextReplyNodeId = "";
+                  let scheduledResumeAt: Date | null = null;
+                  let scheduledCancelOnReply = true;
+                  let switchToHuman = false;
+                  const buttonOptions: Array<{ id: string; title: string }> = [];
+                  let primaryMessageNode: WhatsAppFlowNodeData | undefined;
+                  let flowMedia: { type: "image" | "document"; url: string } | null = null;
+                  let formValidationFailed = false;
+
+                  // If resuming on a waiting form, delay, or condition node, capture response & advance
                   if (resumedFlow && currentNode && (
                     currentNode.type === "form" ||
-                    (currentNode.type === "condition" && currentNode.conditionMode !== "case_status" && currentNode.conditionMode !== "case_priority")
+                    currentNode.type === "delay" ||
+                    (currentNode.type === "condition" && !isNonWaitingConditionNode(currentNode))
                   )) {
-                    if (currentNode.type === "form") {
-                      flowCtx[`form_${currentNode.id || "step"}`] = content;
-                      const matchingForm = await WhatsAppFormModel.findOne({ ownerId, status: "active" });
-                      if (matchingForm) {
-                        await WhatsAppFormSubmissionModel.create({
-                          ownerId,
-                          formId: matchingForm._id,
-                          contactPhone: from,
-                          contactName: profileName || conversation.contactName || "Customer",
-                          data: { response: content, stepTitle: currentNode.title || "Flow Form" },
-                        });
-                        await WhatsAppFormModel.updateOne({ _id: matchingForm._id }, { $inc: { submissionCount: 1 } });
-                        // Also trigger any live Automation Workflows listening to whatsapp_form_submitted
-                        try {
-                          const formFlows = await AutomationModel.find({
+                    if (currentNode.type === "delay") {
+                      touchedNodeIds.add(currentNode.id);
+                      currentNode = nextNodeAfter(currentNode.id, content);
+                    } else if (currentNode.type === "form") {
+                      const validation = validateFormInput(currentNode, content);
+                      if (!validation.valid) {
+                        formValidationFailed = true;
+                        replySegments.push(`⚠️ ${validation.errorMessage}`);
+                        awaitingNextReplyNodeId = currentNode.id || "";
+                        currentNode = undefined;
+                      } else {
+                        touchedNodeIds.add(currentNode.id);
+                        flowCtx[`form_${currentNode.id || "step"}`] = validation.normalized;
+                        const captureField = String(currentNode.captureField || "").trim().replace(/[^A-Za-z0-9_]/g, "");
+                        if (captureField) flowCtx[captureField] = validation.normalized;
+                        const matchingForm = await WhatsAppFormModel.findOne({ ownerId, status: "active" });
+                        if (matchingForm) {
+                          await WhatsAppFormSubmissionModel.create({
                             ownerId,
-                            status: "live",
-                            published: { $ne: null },
+                            formId: matchingForm._id,
+                            contactPhone: from,
+                            contactName: profileName || conversation.contactName || "Customer",
+                            data: {
+                              response: validation.normalized,
+                              ...(captureField ? { field: captureField } : {}),
+                              stepTitle: currentNode.title || "Flow Form",
+                            },
                           });
-                          const formMatchText = `${matchingForm.title || ""} ${String(matchingForm._id)} ${currentNode.title || ""} ${content}`.toLowerCase();
-                          for (const flowDoc of formFlows) {
-                            const fGraph = flowDoc.published as { nodes?: Array<{ id: string; type: string; config: Record<string, string> }> };
-                            const fTrigger = fGraph?.nodes?.find((n) => n.type === "trigger");
-                            if (!fTrigger || fTrigger.config.event !== "whatsapp_form_submitted") continue;
-                            const kw = (fTrigger.config.keyword || "").trim().toLowerCase();
-                            if (kw && !formMatchText.includes(kw)) continue;
-                            const hasActive = await AutomationRunModel.exists({
+                          await WhatsAppFormModel.updateOne({ _id: matchingForm._id }, { $inc: { submissionCount: 1 } });
+                          // Also trigger any live Automation Workflows listening to whatsapp_form_submitted
+                          try {
+                            const formFlows = await AutomationModel.find({
                               ownerId,
-                              automationId: flowDoc._id,
-                              contactPhone: from,
-                              status: { $in: ["queued", "running", "waiting"] },
+                              status: "live",
+                              published: { $ne: null },
                             });
-                            if (!hasActive) {
-                              await AutomationRunModel.create({
+                            const formMatchText = `${matchingForm.title || ""} ${String(matchingForm._id)} ${currentNode.title || ""} ${validation.normalized}`.toLowerCase();
+                            for (const flowDoc of formFlows) {
+                              const fGraph = flowDoc.published as { nodes?: Array<{ id: string; type: string; config: Record<string, string> }> };
+                              const fTrigger = fGraph?.nodes?.find((n) => n.type === "trigger");
+                              if (!fTrigger || fTrigger.config.event !== "whatsapp_form_submitted") continue;
+                              const kw = (fTrigger.config.keyword || "").trim().toLowerCase();
+                              if (kw && !formMatchText.includes(kw)) continue;
+                              const hasActive = await AutomationRunModel.exists({
                                 ownerId,
                                 automationId: flowDoc._id,
-                                version: flowDoc.publishedVersion,
-                                graph: fGraph,
-                                eventId: `wa_form:${from}:${metaMsgId || Date.now()}`,
-                                contactName: profileName || conversation.contactName || "WhatsApp Customer",
                                 contactPhone: from,
-                                status: "queued",
-                                currentNodeId: fTrigger.id,
-                                context: {
-                                  consentConfirmed: true,
-                                  source: "whatsapp_form_submitted",
-                                  whatsappReply: content,
-                                  lastMessageText: content,
-                                  formId: String(matchingForm._id),
-                                  formName: matchingForm.title || "",
-                                  formResponse: content,
-                                  recipientPhoneNumberId: phoneNumberId,
-                                },
+                                status: { $in: ["queued", "running", "waiting"] },
                               });
-                              void processAutomationRuns().catch(() => undefined);
+                              if (!hasActive) {
+                                await AutomationRunModel.create({
+                                  ownerId,
+                                  automationId: flowDoc._id,
+                                  version: flowDoc.publishedVersion,
+                                  graph: fGraph,
+                                  eventId: `wa_form:${from}:${metaMsgId || Date.now()}`,
+                                  contactName: profileName || conversation.contactName || "WhatsApp Customer",
+                                  contactPhone: from,
+                                  status: "queued",
+                                  currentNodeId: fTrigger.id,
+                                  context: {
+                                    consentConfirmed: true,
+                                    source: "whatsapp_form_submitted",
+                                    whatsappReply: validation.normalized,
+                                    lastMessageText: validation.normalized,
+                                    formId: String(matchingForm._id),
+                                    formName: matchingForm.title || "",
+                                    formResponse: validation.normalized,
+                                    recipientPhoneNumberId: phoneNumberId,
+                                  },
+                                });
+                                void processAutomationRuns().catch(() => undefined);
+                              }
                             }
+                          } catch (formAutoErr) {
+                            console.warn("[WhatsApp Webhook] Form automation trigger error:", formAutoErr);
                           }
-                        } catch (formAutoErr) {
-                          console.warn("[WhatsApp Webhook] Form automation trigger error:", formAutoErr);
                         }
+                        currentNode = nextNodeAfter(currentNode.id);
                       }
-                      currentNode = nextNodeAfter(currentNode.id);
                     } else {
+                      touchedNodeIds.add(currentNode.id);
                       flowCtx[`choice_${currentNode.id || "step"}`] = content;
                       currentNode = nextNodeAfter(currentNode.id, content);
                     }
                   } else if (!resumedFlow && currentNode?.type === "trigger") {
+                    touchedNodeIds.add(currentNode.id);
                     currentNode = nextNodeAfter(currentNode.id);
                   }
 
-                  const replySegments: string[] = [];
-                  let awaitingNextReplyNodeId = "";
-                  let switchToHuman = false;
-                  const buttonOptions: Array<{ id: string; title: string }> = [];
-                  let flowMedia: { type: "image" | "document"; url: string } | null = null;
-
-                  for (let hop = 0; hop < 10 && currentNode; hop += 1) {
+                  for (let hop = 0; !formValidationFailed && hop < 14 && currentNode; hop += 1) {
+                    if (currentNode.id) touchedNodeIds.add(currentNode.id);
                     const nodeText = `${currentNode.title || ""} ${currentNode.description || ""}`;
                     const lowerNodeText = nodeText.toLowerCase();
 
                     if (currentNode.type === "message") {
-                      let msgText = String(currentNode.description || currentNode.title || "").trim();
-                      msgText = msgText
-                        .replace(/\{\{\s*name\s*\}\}/gi, profileName || conversation.contactName || "there")
-                        .replace(/\{\{\s*phone\s*\}\}/gi, from)
-                        .replace(/\{\{\s*paymentLink\s*\}\}/gi, flowCtx.paymentLink || "")
-                        .replace(/\{\{\s*calendlyLink\s*\}\}/gi, flowCtx.calendlyLink || "")
-                        .replace(/\{\{\s*caseNumber\s*\}\}/gi, flowCtx.caseNumber || "")
-                        .replace(/\{\{\s*caseStatus\s*\}\}/gi, flowCtx.caseStatus || "")
-                        .replace(/\{\{\s*casePriority\s*\}\}/gi, flowCtx.casePriority || "")
-                        .replace(/\{\{\s*caseSubject\s*\}\}/gi, flowCtx.caseSubject || "")
-                        .replace(/\{\{\s*message\s*\}\}/gi, content);
+                      if (!primaryMessageNode) primaryMessageNode = currentNode;
+                      const msgText = substituteFlowPlaceholders(
+                        String(currentNode.description || currentNode.title || "").trim(),
+                        flowCtx,
+                        {
+                          contactName: profileName || conversation.contactName || "there",
+                          contactPhone: from,
+                          inboundMessage: content,
+                        },
+                      );
 
-                      // Extract quick-reply button options if numbered lines exist (up to 3 Meta buttons)
-                      const optionMatches = msgText.match(/^(?:[1-3]️⃣|[1-3][\.\)])\s+(.+)$/gm) || [];
-                      if (optionMatches.length >= 2 && buttonOptions.length === 0) {
-                        for (const line of optionMatches.slice(0, 3)) {
-                          const cleanOpt = line.replace(/^(?:[1-3]️⃣|[1-3][\.\)])\s+/, "").trim().slice(0, 20);
-                          if (cleanOpt) {
-                            buttonOptions.push({
-                              id: `opt_${buttonOptions.length + 1}`,
-                              title: cleanOpt,
-                            });
-                          }
-                        }
-                      }
-                      if (Array.isArray(currentNode.buttons) && currentNode.buttons.length > 0 && buttonOptions.length === 0) {
-                        for (const [index, title] of currentNode.buttons.slice(0, 3).entries()) {
-                          const cleanTitle = String(title || "").trim().slice(0, 20);
-                          if (cleanTitle) buttonOptions.push({ id: `flow_${currentNode.id || "step"}_${index + 1}`, title: cleanTitle });
-                        }
-                      }
+                      const extractedButtons = extractFlowButtonOptions(currentNode, msgText, buttonOptions);
+                      buttonOptions.splice(0, buttonOptions.length, ...extractedButtons);
                       if (currentNode.mediaType && currentNode.mediaUrl) {
                         try {
                           const mediaUrl = new URL(currentNode.mediaUrl);
@@ -1042,14 +1045,35 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                       }
                       if (msgText) replySegments.push(msgText);
                       const upcoming = nextNodeAfter(currentNode.id);
-                      const waitsForCustomer = upcoming?.type === "form" || (
-                        upcoming?.type === "condition" && upcoming.conditionMode !== "case_status" && upcoming.conditionMode !== "case_priority"
+                      const waitsForCustomer = upcoming?.type === "form" || upcoming?.type === "delay" || (
+                        upcoming?.type === "condition" && !isNonWaitingConditionNode(upcoming)
                       );
                       if (upcoming && waitsForCustomer) {
                         awaitingNextReplyNodeId = upcoming.id || "";
+                        if (upcoming.type === "delay") {
+                          const d = computeDelayMs(upcoming);
+                          scheduledResumeAt = new Date(Date.now() + d.ms);
+                          scheduledCancelOnReply = upcoming.cancelOnReply !== false;
+                        }
                         break;
                       }
                       currentNode = upcoming;
+                    } else if (currentNode.type === "delay") {
+                      const d = computeDelayMs(currentNode);
+                      awaitingNextReplyNodeId = currentNode.id || "";
+                      scheduledResumeAt = new Date(Date.now() + d.ms);
+                      scheduledCancelOnReply = currentNode.cancelOnReply !== false;
+                      break;
+                    } else if (currentNode.type === "api_request" || (currentNode.type === "action" && currentNode.actionKind === "api_request")) {
+                      await executeTwoWayApiNode(currentNode, flowCtx, {
+                        contactName: profileName || conversation.contactName || "Customer",
+                        contactPhone: from,
+                        inboundText: content,
+                      }).catch(() => {
+                        flowCtx._lastApiOk = "false";
+                        flowCtx._lastApiStatus = "0";
+                      });
+                      currentNode = nextNodeAfter(currentNode.id);
                     } else if (currentNode.type === "form") {
                       replySegments.push(
                         `📝 ${currentNode.title || "Quick Details"}:\n${currentNode.description || "Please reply with your details to proceed."}`,
@@ -1057,34 +1081,11 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                       awaitingNextReplyNodeId = currentNode.id || "";
                       break;
                     } else if (currentNode.type === "condition") {
-                      if (currentNode.conditionMode === "case_status" || currentNode.conditionMode === "case_priority") {
-                        const conditionMode = currentNode.conditionMode;
-                        const conditionNodeId = currentNode.id;
-                        const fieldValue = String(
-                          conditionMode === "case_status" ? flowCtx.caseStatus || "" : flowCtx.casePriority || "",
-                        ).toLowerCase().replace(/_/g, " ").trim();
-                        const outgoing = edges.filter((edge) => edge.from === conditionNodeId);
-                        const matchedEdge = fieldValue
-                          ? outgoing.find((edge) => {
-                            const values = String(edge.matchKeywords || edge.caseLabel || "")
-                              .split(",")
-                              .map((value) => value.toLowerCase().replace(/_/g, " ").trim())
-                              .filter((value) => value && value !== "default" && value !== "else");
-                            return values.includes(fieldValue);
-                          })
-                          : undefined;
-                        const fallbackEdge = outgoing.find((edge) => {
-                          const value = String(edge.matchKeywords || edge.caseLabel || "").toLowerCase().trim();
-                          return value === "default" || value === "else" || value === "*";
-                        });
-                        const targetId = matchedEdge?.to || fallbackEdge?.to;
-                        currentNode = targetId ? nodes.find((node) => node.id === targetId) : undefined;
+                      if (isNonWaitingConditionNode(currentNode)) {
+                        const resolved = resolveNonWaitingConditionTarget(currentNode, nodes, edges, flowCtx);
+                        currentNode = resolved.targetNode;
                         if (!currentNode) {
-                          replySegments.push(
-                            fieldValue
-                              ? `The current case ${conditionMode === "case_status" ? "status" : "priority"} is ${fieldValue}, but no matching branch is configured.`
-                              : "I couldn't find a case status or priority to evaluate. Please open or look up a case first.",
-                          );
+                          replySegments.push(resolved.missingBranchMessage);
                           break;
                         }
                         continue;
@@ -1093,223 +1094,49 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                       awaitingNextReplyNodeId = currentNode.id || "";
                       break;
                     } else if (currentNode.type === "action") {
-                      const caseOperation = currentNode.caseAction || (
-                        lowerNodeText.includes("support case") || lowerNodeText.includes("open case") || lowerNodeText.includes("ticket")
-                          ? "create"
-                          : ""
-                      );
-                      if (lowerNodeText.includes("razorpay") || lowerNodeText.includes("payment")) {
-                        const amountMatch = lowerNodeText.match(/\b(\d{2,6})\b/);
-                        const amount = amountMatch ? Number(amountMatch[1]) : 999;
-                        try {
-                          const payLink = await createRazorpayPaymentLinkForOrg(ownerId, {
-                            amount,
-                            currency: "INR",
-                            description: matchedFlow.name,
-                            customerName: profileName || "Customer",
-                            customerPhone: from,
-                          });
-                          flowCtx.paymentLink = payLink.shortUrl;
-                          replySegments.push(`💳 Secure Razorpay Payment Link (₹${amount}):\n${payLink.shortUrl}`);
-                        } catch {
-                          /* Razorpay not connected yet */
-                        }
-                      }
-                      if (lowerNodeText.includes("calendar") || lowerNodeText.includes("calendly") || lowerNodeText.includes("book")) {
-                        try {
-                          const cal = await bookConnectedCalendars(ownerId, {
-                            title: matchedFlow.name,
-                            durationMinutes: 30,
-                            customerName: profileName || "Customer",
-                            customerPhone: from,
-                          });
-                          const calUrl = cal.calendlyLink || cal.calendarHtmlLink || "";
-                          if (calUrl) {
-                            flowCtx.calendlyLink = calUrl;
-                            replySegments.push(`📅 Book your slot here:\n${calUrl}`);
-                          }
-                        } catch {
-                          /* Calendar not connected yet */
-                        }
-                      }
-                      if (lowerNodeText.includes("crm") || lowerNodeText.includes("hubspot") || lowerNodeText.includes("zoho") || lowerNodeText.includes("sheet")) {
-                        void syncLeadToConnectedCrms(ownerId, {
-                          contactName: profileName || "WhatsApp Customer",
-                          contactPhone: from,
-                          stage: "WhatsApp Flow Triggered",
-                          tag: matchedFlow.name,
-                          summary: content,
-                        }).catch(() => undefined);
-                      }
-                      if (lowerNodeText.includes("slack")) {
-                        void notifyConnectedSlack(
-                          ownerId,
-                          `💬 *WhatsApp Flow "${matchedFlow.name}" triggered* by ${profileName || from}: "${content}"`,
-                        ).catch(() => undefined);
-                      }
-                      if (lowerNodeText.includes("voice") || lowerNodeText.includes("call")) {
-                        void initiateVoiceCallForWhatsAppContact(ownerId, {
-                          contactPhone: from,
-                          contactName: profileName || conversation.contactName || "Customer",
-                          voiceAgentId: activeCustomAgent?.voiceAgentId || agentConfig?.voiceAgentId,
-                          conversationId: String(conversation._id),
-                        }).catch((err) => {
-                          console.warn("[WhatsApp Flow] Voice call trigger skipped:", err instanceof Error ? err.message : err);
-                        });
-                      }
-                      if (caseOperation === "create") {
-                        const caseSubject = String(currentNode.caseSubject || `${matchedFlow.name}: {{message}}`)
-                          .replace(/\{\{\s*name\s*\}\}/gi, profileName || conversation.contactName || "Customer")
-                          .replace(/\{\{\s*phone\s*\}\}/gi, from)
-                          .replace(/\{\{\s*message\s*\}\}/gi, content.slice(0, 120));
-                        const newCase = await createSupportCaseForContact({
-                          ownerId,
-                          conversationId: String(conversation._id),
-                          contactPhone: from,
-                          contactName: profileName || conversation.contactName || "Customer",
-                          subject: caseSubject,
-                          category: currentNode.caseCategory || "Support",
-                          priority: currentNode.casePriority || "medium",
-                          slaMinutes: Number(currentNode.caseSlaMinutes) || undefined,
-                          notes: Object.values(flowCtx).join(" | ") || content,
-                        });
-                        flowCtx.caseNumber = newCase.caseNumber;
-                        flowCtx.caseStatus = newCase.status;
-                        flowCtx.casePriority = newCase.priority;
-                        flowCtx.caseSubject = newCase.subject;
-                        replySegments.push(`Support case created: *${newCase.caseNumber}*\nSubject: ${newCase.subject}\nStatus: Open · Priority: ${newCase.priority}. Reply with the case number anytime to check progress.`);
-                      } else if (caseOperation === "lookup") {
-                        const requestedCaseNumber = content.match(/\b(CASE-\d{3,8})\b/i)?.[1] || flowCtx.caseNumber;
-                        const customerCases = await lookupSupportCasesForPhone(ownerId, from, requestedCaseNumber);
-                        const foundCase = customerCases[0];
-                        if (foundCase) {
-                          flowCtx.caseNumber = foundCase.caseNumber;
-                          flowCtx.caseStatus = foundCase.status;
-                          flowCtx.casePriority = foundCase.priority;
-                          flowCtx.caseSubject = foundCase.subject;
-                          replySegments.push(`Case *${foundCase.caseNumber}*\nSubject: ${foundCase.subject}\nStatus: ${foundCase.status.replace("_", " ")} · Priority: ${foundCase.priority}`);
-                        } else {
-                          replySegments.push("I couldn't find a support case for this number. Reply with your case number, for example CASE-1001, or open a new support case.");
-                        }
-                      } else if (caseOperation === "update_status") {
-                        const requestedCaseNumber = content.match(/\b(CASE-\d{3,8})\b/i)?.[1] || flowCtx.caseNumber;
-                        const caseFilter = requestedCaseNumber
-                          ? { caseNumber: requestedCaseNumber.toUpperCase() }
-                          : { status: { $ne: "resolved" } };
-                        const caseToUpdate = await WhatsAppSupportCaseModel.findOne({
-                          ownerId,
-                          contactPhone: from,
-                          ...caseFilter,
-                        }).sort({ createdAt: -1 });
-                        if (!caseToUpdate) {
-                          replySegments.push("I couldn't find an open support case to update. Please reply with your CASE number or create a new case first.");
-                        } else {
-                          caseToUpdate.status = currentNode.caseStatus || "in_progress";
-                          await caseToUpdate.save();
-                          flowCtx.caseNumber = caseToUpdate.caseNumber;
-                          flowCtx.caseStatus = caseToUpdate.status;
-                          flowCtx.casePriority = caseToUpdate.priority;
-                          flowCtx.caseSubject = caseToUpdate.subject;
-                          void handleCaseStatusAutomationUpdate({ ownerId, supportCase: caseToUpdate }).catch((error) => {
-                            console.warn("[WhatsApp Flow] Case status automation update failed:", error instanceof Error ? error.message : error);
-                          });
-                          void syncLeadToConnectedCrms(ownerId, {
-                            contactName: caseToUpdate.contactName || "Customer",
-                            contactPhone: from,
-                            stage: caseToUpdate.status === "resolved" ? "Case Resolved" : "Case In Progress",
-                            tag: caseToUpdate.caseNumber,
-                            summary: `[${caseToUpdate.caseNumber}] Updated to ${caseToUpdate.status}`,
-                          }).catch(() => undefined);
-                          replySegments.push(`Case *${caseToUpdate.caseNumber}* is now *${caseToUpdate.status.replace("_", " ")}*.`);
-                        }
-                      } else if (caseOperation === "escalate") {
-                        const requestedCaseNumber = content.match(/\b(CASE-\d{3,8})\b/i)?.[1] || flowCtx.caseNumber;
-                        const caseFilter = requestedCaseNumber
-                          ? { caseNumber: requestedCaseNumber.toUpperCase() }
-                          : { status: { $ne: "resolved" } };
-                        const caseToEscalate = await WhatsAppSupportCaseModel.findOne({
-                          ownerId,
-                          contactPhone: from,
-                          ...caseFilter,
-                        }).sort({ createdAt: -1 });
-                        if (!caseToEscalate) {
-                          replySegments.push("I couldn't find an open support case to escalate. Please reply with your CASE number or create a new case first.");
-                        } else {
-                          caseToEscalate.status = "in_progress";
-                          caseToEscalate.priority = "urgent";
-                          caseToEscalate.slaEscalatedAt = new Date();
-                          await caseToEscalate.save();
-                          flowCtx.caseNumber = caseToEscalate.caseNumber;
-                          flowCtx.caseStatus = caseToEscalate.status;
-                          flowCtx.casePriority = caseToEscalate.priority;
-                          flowCtx.caseSubject = caseToEscalate.subject;
-                          void handleCaseStatusAutomationUpdate({ ownerId, supportCase: caseToEscalate }).catch(() => undefined);
-                          void notifyConnectedSlack(
-                            ownerId,
-                            `⚠️ *Case escalated: ${caseToEscalate.caseNumber}*\n${caseToEscalate.subject}\nPriority: urgent. Please review this case.`,
-                          ).catch(() => undefined);
-                          replySegments.push(`Case *${caseToEscalate.caseNumber}* has been escalated to urgent priority. A support specialist has been alerted.`);
-                        }
-                      }
-                      if (!caseOperation && (lowerNodeText.includes("support case") || lowerNodeText.includes("open case") || lowerNodeText.includes("ticket"))) {
-                        try {
-                          const newCase = await createSupportCaseForContact({
-                            ownerId,
-                            conversationId: String(conversation._id),
-                            contactPhone: from,
-                            contactName: profileName || conversation.contactName || "Customer",
-                            subject: `${matchedFlow.name}: ${content.slice(0, 80)}`,
-                            category: currentNode.title || "WhatsApp Support",
-                            notes: Object.values(flowCtx).join(" | "),
-                          });
-                          flowCtx.caseNumber = newCase.caseNumber;
-                          replySegments.push(`🎫 Support Case Created: *${newCase.caseNumber}*\nStatus: Open — Our team has received your case. Reply "${newCase.caseNumber}" anytime to check status.`);
-                        } catch {
-                          /* Non-fatal if case logging fails */
-                        }
-                      }
-                      if (lowerNodeText.includes("handover") || lowerNodeText.includes("human") || lowerNodeText.includes("takeover")) {
-                        switchToHuman = true;
-                      }
+                      const actionResult = await executeFlowActionStep({
+                        ownerId,
+                        flowId: String(matchedFlow._id),
+                        flowName: matchedFlow.name,
+                        ecommerceStoreProvider: matchedFlow.ecommerceStoreProvider || undefined,
+                        currentNode,
+                        hasNextNode: Boolean(nextNodeAfter(currentNode.id)),
+                        flowCtx,
+                        replySegments,
+                        contactPhone: from,
+                        contactName: profileName || conversation.contactName || "Customer",
+                        inboundText: content,
+                        conversationId: String(conversation._id),
+                        voiceAgentId: activeCustomAgent?.voiceAgentId || agentConfig?.voiceAgentId,
+                      });
+                      if (actionResult.switchToHuman) switchToHuman = true;
                       currentNode = nextNodeAfter(currentNode.id);
                     } else {
                       currentNode = nextNodeAfter(currentNode.id);
                     }
                   }
 
-                  let flowReply = replySegments.join("\n\n").trim() ||
-                    `Thank you for inquiring about ${matchedFlow.name}! How can our team assist you today?`;
-                  if (flowCtx.paymentLink) {
-                    flowReply = flowReply.replace(/\{\{\s*paymentLink\s*\}\}/gi, flowCtx.paymentLink);
-                  }
-                  if (flowCtx.calendlyLink) {
-                    flowReply = flowReply.replace(/\{\{\s*calendlyLink\s*\}\}/gi, flowCtx.calendlyLink);
-                  }
-                  if (flowCtx.caseNumber) {
-                    flowReply = flowReply.replace(/\{\{\s*caseNumber\s*\}\}/gi, flowCtx.caseNumber);
-                  }
-                  flowReply = flowReply
-                    .replace(/\{\{\s*caseStatus\s*\}\}/gi, flowCtx.caseStatus || "")
-                    .replace(/\{\{\s*casePriority\s*\}\}/gi, flowCtx.casePriority || "")
-                    .replace(/\{\{\s*caseSubject\s*\}\}/gi, flowCtx.caseSubject || "")
-                    .replace(/\{\{\s*message\s*\}\}/gi, content);
+                  const flowReply = substituteFlowPlaceholders(
+                    replySegments.join("\n\n").trim() ||
+                    `Thank you for inquiring about ${matchedFlow.name}! How can our team assist you today?`,
+                    flowCtx,
+                    {
+                      contactName: profileName || conversation.contactName || "there",
+                      contactPhone: from,
+                      inboundMessage: content,
+                    },
+                  );
 
-                  const sendOptions: Parameters<typeof sendWhatsAppMessage>[3] =
-                    buttonOptions.length > 0 && buttonOptions.length <= 3 && flowReply.length <= 1024
-                      ? {
-                        type: "interactive",
-                        interactive: {
-                          type: "button",
-                          body: { text: flowReply },
-                          action: {
-                            buttons: buttonOptions.map((b) => ({
-                              type: "reply",
-                              reply: b,
-                            })),
-                          },
-                        },
-                      }
-                      : { type: "text", text: flowReply };
+                  const builtMsg = buildWhatsAppSendOptionsForMessage({
+                    bodyText: flowReply,
+                    primaryMessageNode,
+                    buttonOptions,
+                    flowCtx,
+                    contactName: profileName || conversation.contactName || "there",
+                    contactPhone: from,
+                    inboundText: content,
+                  });
+                  const sendOptions = builtMsg.sendOptions;
 
                   if (flowMedia) {
                     const mediaOptions: Parameters<typeof sendWhatsAppMessage>[3] = flowMedia.type === "image"
@@ -1329,32 +1156,45 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     });
                   }
 
-                  const sendResult = await sendWhatsAppMessage(
-                    phoneNumberId,
-                    accessToken,
-                    from,
-                    sendOptions,
-                  );
+                  if (replySegments.length > 0 || sendOptions.type !== "text" || !scheduledResumeAt) {
+                    const sendResult = await sendWhatsAppMessage(
+                      phoneNumberId,
+                      accessToken,
+                      from,
+                      sendOptions,
+                    );
 
-                  await WhatsAppMessageModel.create({
-                    ownerId,
-                    conversationId: conversation._id,
-                    direction: "outbound",
-                    senderPhone: "Vozon Flow Automation",
-                    recipientPhone: from,
-                    type: sendOptions.type === "interactive" ? "interactive" : "text",
-                    content: flowReply,
-                    status: "delivered",
-                    metaMessageId: sendResult.messageId,
-                  });
+                    await WhatsAppMessageModel.create({
+                      ownerId,
+                      conversationId: conversation._id,
+                      direction: "outbound",
+                      senderPhone: "Vozon Flow Automation",
+                      recipientPhone: from,
+                      type: sendOptions.type === "interactive" ? "interactive" : sendOptions.type === "template" ? "template" : "text",
+                      content: flowReply,
+                      status: "delivered",
+                      metaMessageId: sendResult.messageId,
+                    });
+                    conversation.lastMessageText = flowReply;
+                    conversation.lastMessageTimestamp = new Date();
+                  }
 
                   conversation.activeFlowId = awaitingNextReplyNodeId ? String(matchedFlow._id) : "";
                   conversation.activeFlowNodeId = awaitingNextReplyNodeId;
                   conversation.activeFlowContext = awaitingNextReplyNodeId ? flowCtx : {};
+                  conversation.flowResumeAt = scheduledResumeAt;
+                  conversation.flowWaitCancelOnReply = scheduledCancelOnReply;
                   if (switchToHuman) conversation.mode = "human";
-                  conversation.lastMessageText = flowReply;
-                  conversation.lastMessageTimestamp = new Date();
                   await conversation.save();
+
+                  if (touchedNodeIds.size > 0) {
+                    const incStats: Record<string, number> = {};
+                    for (const nid of touchedNodeIds) {
+                      incStats[`nodeStats.${nid}.entered`] = 1;
+                      if (nid !== awaitingNextReplyNodeId) incStats[`nodeStats.${nid}.completed`] = 1;
+                    }
+                    void WhatsAppFlowModel.updateOne({ _id: matchedFlow._id }, { $inc: incStats }).catch(() => undefined);
+                  }
                   continue;
                 }
 
@@ -1459,4 +1299,864 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
       }
     }
   }
+}
+
+function timingSafeEqualsText(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  if (left.length !== right.length || left.length === 0) return false;
+  return timingSafeEqual(left, right);
+}
+
+function resolveNonWaitingConditionTarget(
+  currentNode: WhatsAppFlowNodeData,
+  nodes: WhatsAppFlowNodeData[],
+  edges: WhatsAppFlowEdgeData[],
+  flowCtx: Record<string, string>,
+): { targetNode: WhatsAppFlowNodeData | undefined; missingBranchMessage: string } {
+  const conditionMode = currentNode.conditionMode;
+  const fieldValue = String(
+    conditionMode === "case_status"
+      ? flowCtx.caseStatus || ""
+      : conditionMode === "case_priority"
+        ? flowCtx.casePriority || ""
+        : conditionMode === "order_status"
+          ? flowCtx.fulfillmentStatus || flowCtx.orderStatus || ""
+          : conditionMode === "api_status"
+            ? (flowCtx._lastApiOk === "true" ? "success" : "error")
+            : conditionMode === "variable" && currentNode.compareVariable
+              ? flowCtx[currentNode.compareVariable] || ""
+              : flowCtx.contactTag || "",
+  )
+    .toLowerCase()
+    .replace(/_/g, " ")
+    .trim();
+  const outgoing = edges.filter((edge) => edge.from === currentNode.id);
+  const matchedEdge = fieldValue
+    ? outgoing.find((edge) => {
+      const values = String(edge.matchKeywords || edge.caseLabel || "")
+        .split(",")
+        .map((value) => value.toLowerCase().replace(/_/g, " ").trim())
+        .filter((value) => value && value !== "default" && value !== "else");
+      return values.some((val) => fieldValue === val || fieldValue.includes(val));
+    })
+    : undefined;
+  const fallbackEdge = outgoing.find((edge) => {
+    const value = String(edge.matchKeywords || edge.caseLabel || "").toLowerCase().trim();
+    return value === "default" || value === "else" || value === "*";
+  });
+  const targetId = matchedEdge?.to || fallbackEdge?.to;
+  const targetNode = targetId ? nodes.find((node) => node.id === targetId) : undefined;
+  const label = conditionMode === "order_status"
+    ? "order status"
+    : conditionMode === "tag"
+      ? "tag"
+      : conditionMode === "case_status"
+        ? "case status"
+        : conditionMode === "api_status"
+          ? "API status"
+          : conditionMode === "variable"
+            ? "variable"
+            : "case priority";
+  return {
+    targetNode,
+    missingBranchMessage: fieldValue
+      ? `The evaluated ${label} is ${fieldValue}, but no matching branch is configured.`
+      : "I couldn't find a matching status value to evaluate yet.",
+  };
+}
+
+async function executeFlowActionStep(params: {
+  ownerId: string;
+  flowId: string;
+  flowName: string;
+  ecommerceStoreProvider?: string;
+  currentNode: WhatsAppFlowNodeData;
+  hasNextNode: boolean;
+  flowCtx: Record<string, string>;
+  replySegments: string[];
+  contactPhone: string;
+  contactName: string;
+  inboundText: string;
+  conversationId: string;
+  voiceAgentId?: string;
+}): Promise<{ switchToHuman: boolean }> {
+  const { ownerId, flowId, flowName, currentNode, hasNextNode, flowCtx, replySegments, contactPhone, contactName, inboundText, conversationId, voiceAgentId } = params;
+  const nodeText = `${currentNode.title || ""} ${currentNode.description || ""}`;
+  const lowerNodeText = nodeText.toLowerCase();
+  const actionKind = currentNode.actionKind || "";
+  const preferredStore =
+    currentNode.ecommerceProvider && currentNode.ecommerceProvider !== "auto"
+      ? currentNode.ecommerceProvider
+      : params.ecommerceStoreProvider;
+  const caseOperation = currentNode.caseAction || (
+    lowerNodeText.includes("support case") || lowerNodeText.includes("open case") || lowerNodeText.includes("ticket")
+      ? "create"
+      : ""
+  );
+  let switchToHuman = false;
+
+  if (actionKind === "ecommerce_catalog") {
+    try {
+      const catalog = await fetchEcommerceCatalog(ownerId, {
+        provider: preferredStore,
+        query: currentNode.ecommerceQuery,
+        limit: currentNode.ecommerceLimit || 4,
+      });
+      if (catalog.products.length > 0) {
+        flowCtx.storeName = catalog.storeName;
+        flowCtx.productName = catalog.products[0].title;
+        flowCtx.productPrice = `${catalog.products[0].currency} ${catalog.products[0].price}`;
+        flowCtx.productUrl = catalog.products[0].url;
+        const lines = catalog.products.map(
+          (p, idx) => `${idx + 1}. *${p.title}* — ${p.currency} ${p.price}${p.url ? `\n   ${p.url}` : ""}`,
+        );
+        replySegments.push(`🛍️ *${catalog.storeName || "Store"} Featured Catalog*\n${lines.join("\n")}`);
+      } else {
+        replySegments.push("Our live store catalog is temporarily empty. Reply with the product name you are looking for!");
+      }
+    } catch {
+      /* Non-fatal if store is disconnected */
+    }
+  }
+  if (actionKind === "ecommerce_order_lookup") {
+    try {
+      const extractedOrder = inboundText.match(/#?([A-Za-z0-9-]{3,14})\b/)?.[1] || flowCtx.orderNumber;
+      const found = await lookupEcommerceOrder(ownerId, {
+        provider: preferredStore,
+        orderNumber: extractedOrder,
+        customerPhone: contactPhone,
+      });
+      if (found.order) {
+        flowCtx.storeName = found.storeName;
+        flowCtx.orderNumber = found.order.orderNumber;
+        flowCtx.orderStatus = found.order.financialStatus;
+        flowCtx.fulfillmentStatus = found.order.fulfillmentStatus;
+        flowCtx.orderTotal = `${found.order.currency} ${found.order.total}`;
+        flowCtx.trackingNumber = found.order.trackingNumber || "";
+        flowCtx.trackingUrl = found.order.trackingUrl || "";
+        flowCtx.itemsSummary = found.order.itemsSummary || "";
+        if (!hasNextNode) {
+          replySegments.push(
+            `📦 Order *${found.order.orderNumber}* (${found.storeName})\nStatus: *${found.order.fulfillmentStatus}* · Payment: ${found.order.financialStatus}\nTotal: ${found.order.currency} ${found.order.total}${found.order.trackingUrl ? `\nTrack: ${found.order.trackingUrl}` : ""}`,
+          );
+        }
+      } else if (!hasNextNode) {
+        replySegments.push("I couldn't find an order with that reference yet. Please double-check your Order ID (for example #1001).");
+      }
+    } catch {
+      /* Non-fatal if order lookup fails */
+    }
+  }
+  if (actionKind === "ecommerce_cart_recovery") {
+    flowCtx.couponCode = flowCtx.couponCode || currentNode.ecommerceDiscountCode || "SAVE10";
+    flowCtx.itemsSummary = flowCtx.itemsSummary || "your selected items";
+    if (!hasNextNode && flowCtx.cartUrl) {
+      replySegments.push(`🛒 Complete your checkout using code *${flowCtx.couponCode}*: ${flowCtx.cartUrl}`);
+    }
+  }
+  if (actionKind === "ecommerce_cod_confirm") {
+    flowCtx.orderStatus = "cod_verified";
+    flowCtx.fulfillmentStatus = "ready_to_ship";
+    flowCtx.contactTag = "cod_confirmed";
+    replySegments.push(`✅ Cash-on-Delivery confirmed${flowCtx.orderNumber ? ` for *${flowCtx.orderNumber}*` : ""}! Your order is queued for dispatch.`);
+    void syncLeadToConnectedCrms(ownerId, {
+      contactName: contactName || "WhatsApp Customer",
+      contactPhone,
+      stage: "COD Confirmed",
+      tag: flowCtx.orderNumber || flowName,
+      summary: `Verified COD order via WhatsApp Flow (${flowName})`,
+    }).catch(() => undefined);
+  }
+  if (actionKind === "tag_contact" && currentNode.tagValue) {
+    flowCtx.contactTag = currentNode.tagValue;
+    void WhatsAppContactModel.updateOne(
+      { ownerId, phoneNumber: contactPhone },
+      { $addToSet: { tags: currentNode.tagValue } },
+    ).catch(() => undefined);
+  }
+  if (actionKind === "webhook" && currentNode.webhookUrl) {
+    try {
+      const target = await assertSafePublicUrl(currentNode.webhookUrl, {
+        requireHttps: true,
+        fieldLabel: "Flow Webhook URL",
+      });
+      void fetch(target.toString(), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          flowId,
+          flowName,
+          phone: contactPhone,
+          name: contactName,
+          message: inboundText,
+          context: flowCtx,
+        }),
+        signal: AbortSignal.timeout(8_000),
+      }).catch(() => undefined);
+    } catch {
+      /* Ignore unsafe webhook URL */
+    }
+  }
+  if (actionKind === "razorpay" || lowerNodeText.includes("razorpay") || lowerNodeText.includes("payment")) {
+    const amountMatch = lowerNodeText.match(/\b(\d{2,6})\b/);
+    const amount = Number(currentNode.paymentAmount) || (amountMatch ? Number(amountMatch[1]) : 999);
+    const currency = currentNode.paymentCurrency || "INR";
+    try {
+      const payLink = await createRazorpayPaymentLinkForOrg(ownerId, {
+        amount,
+        currency,
+        description: currentNode.paymentDescription || flowName,
+        customerName: contactName || "Customer",
+        customerPhone: contactPhone,
+      });
+      flowCtx.paymentLink = payLink.shortUrl;
+      replySegments.push(`💳 Secure Razorpay Payment Link (${currency === "INR" ? "₹" : `${currency} `}${amount}):\n${payLink.shortUrl}`);
+    } catch {
+      /* Razorpay not connected yet */
+    }
+  }
+  if (actionKind === "calendar" || lowerNodeText.includes("calendar") || lowerNodeText.includes("calendly") || lowerNodeText.includes("book")) {
+    try {
+      const cal = await bookConnectedCalendars(ownerId, {
+        title: flowName,
+        durationMinutes: 30,
+        customerName: contactName || "Customer",
+        customerPhone: contactPhone,
+      });
+      const calUrl = cal.calendlyLink || cal.calendarHtmlLink || "";
+      if (calUrl) {
+        flowCtx.calendlyLink = calUrl;
+        replySegments.push(`📅 Book your slot here:\n${calUrl}`);
+      }
+    } catch {
+      /* Calendar not connected yet */
+    }
+  }
+  if (actionKind === "crm" || lowerNodeText.includes("crm") || lowerNodeText.includes("hubspot") || lowerNodeText.includes("zoho") || lowerNodeText.includes("sheet")) {
+    void syncLeadToConnectedCrms(ownerId, {
+      contactName: contactName || "WhatsApp Customer",
+      contactPhone,
+      stage: "WhatsApp Flow Triggered",
+      tag: flowName,
+      summary: inboundText || flowCtx.itemsSummary || flowName,
+    }).catch(() => undefined);
+  }
+  if (actionKind === "slack" || lowerNodeText.includes("slack")) {
+    void notifyConnectedSlack(
+      ownerId,
+      `💬 *WhatsApp Flow "${flowName}" triggered* for ${contactName || contactPhone}: "${inboundText || flowName}"`,
+    ).catch(() => undefined);
+  }
+  if (actionKind === "voice" || lowerNodeText.includes("voice") || lowerNodeText.includes("call")) {
+    void initiateVoiceCallForWhatsAppContact(ownerId, {
+      contactPhone,
+      contactName: contactName || "Customer",
+      voiceAgentId,
+      conversationId,
+    }).catch((err) => {
+      console.warn("[WhatsApp Flow] Voice call trigger skipped:", err instanceof Error ? err.message : err);
+    });
+  }
+  if (caseOperation === "create") {
+    try {
+      const caseSubject = String(currentNode.caseSubject || `${flowName}: {{message}}`)
+        .replace(/\{\{\s*name\s*\}\}/gi, contactName || "Customer")
+        .replace(/\{\{\s*phone\s*\}\}/gi, contactPhone)
+        .replace(/\{\{\s*message\s*\}\}/gi, inboundText.slice(0, 120));
+      const newCase = await createSupportCaseForContact({
+        ownerId,
+        conversationId,
+        contactPhone,
+        contactName: contactName || "Customer",
+        subject: caseSubject,
+        category: currentNode.caseCategory || "Support",
+        priority: currentNode.casePriority || "medium",
+        slaMinutes: Number(currentNode.caseSlaMinutes) || undefined,
+        notes: Object.values(flowCtx).join(" | ") || inboundText,
+      });
+      flowCtx.caseNumber = newCase.caseNumber;
+      flowCtx.caseStatus = newCase.status;
+      flowCtx.casePriority = newCase.priority;
+      flowCtx.caseSubject = newCase.subject;
+      replySegments.push(`Support case created: *${newCase.caseNumber}*\nSubject: ${newCase.subject}\nStatus: Open · Priority: ${newCase.priority}. Reply with the case number anytime to check progress.`);
+    } catch {
+      /* Non-fatal if case creation fails */
+    }
+  } else if (caseOperation === "lookup") {
+    const requestedCaseNumber = inboundText.match(/\b(CASE-\d{3,8})\b/i)?.[1] || flowCtx.caseNumber;
+    const customerCases = await lookupSupportCasesForPhone(ownerId, contactPhone, requestedCaseNumber);
+    const foundCase = customerCases[0];
+    if (foundCase) {
+      flowCtx.caseNumber = foundCase.caseNumber;
+      flowCtx.caseStatus = foundCase.status;
+      flowCtx.casePriority = foundCase.priority;
+      flowCtx.caseSubject = foundCase.subject;
+      replySegments.push(`Case *${foundCase.caseNumber}*\nSubject: ${foundCase.subject}\nStatus: ${foundCase.status.replace("_", " ")} · Priority: ${foundCase.priority}`);
+    } else {
+      replySegments.push("I couldn't find a support case for this number. Reply with your case number, for example CASE-1001, or open a new support case.");
+    }
+  } else if (caseOperation === "update_status") {
+    const requestedCaseNumber = inboundText.match(/\b(CASE-\d{3,8})\b/i)?.[1] || flowCtx.caseNumber;
+    const caseFilter = requestedCaseNumber
+      ? { caseNumber: requestedCaseNumber.toUpperCase() }
+      : { status: { $ne: "resolved" } };
+    const caseToUpdate = await WhatsAppSupportCaseModel.findOne({
+      ownerId,
+      contactPhone,
+      ...caseFilter,
+    }).sort({ createdAt: -1 });
+    if (!caseToUpdate) {
+      replySegments.push("I couldn't find an open support case to update. Please reply with your CASE number or create a new case first.");
+    } else {
+      caseToUpdate.status = currentNode.caseStatus || "in_progress";
+      await caseToUpdate.save();
+      flowCtx.caseNumber = caseToUpdate.caseNumber;
+      flowCtx.caseStatus = caseToUpdate.status;
+      flowCtx.casePriority = caseToUpdate.priority;
+      flowCtx.caseSubject = caseToUpdate.subject;
+      void handleCaseStatusAutomationUpdate({ ownerId, supportCase: caseToUpdate }).catch((error) => {
+        console.warn("[WhatsApp Flow] Case status automation update failed:", error instanceof Error ? error.message : error);
+      });
+      void syncLeadToConnectedCrms(ownerId, {
+        contactName: caseToUpdate.contactName || "Customer",
+        contactPhone,
+        stage: caseToUpdate.status === "resolved" ? "Case Resolved" : "Case In Progress",
+        tag: caseToUpdate.caseNumber,
+        summary: `[${caseToUpdate.caseNumber}] Updated to ${caseToUpdate.status}`,
+      }).catch(() => undefined);
+      replySegments.push(`Case *${caseToUpdate.caseNumber}* is now *${caseToUpdate.status.replace("_", " ")}*.`);
+    }
+  } else if (caseOperation === "escalate") {
+    const requestedCaseNumber = inboundText.match(/\b(CASE-\d{3,8})\b/i)?.[1] || flowCtx.caseNumber;
+    const caseFilter = requestedCaseNumber
+      ? { caseNumber: requestedCaseNumber.toUpperCase() }
+      : { status: { $ne: "resolved" } };
+    const caseToEscalate = await WhatsAppSupportCaseModel.findOne({
+      ownerId,
+      contactPhone,
+      ...caseFilter,
+    }).sort({ createdAt: -1 });
+    if (!caseToEscalate) {
+      replySegments.push("I couldn't find an open support case to escalate. Please reply with your CASE number or create a new case first.");
+    } else {
+      caseToEscalate.status = "in_progress";
+      caseToEscalate.priority = "urgent";
+      caseToEscalate.slaEscalatedAt = new Date();
+      await caseToEscalate.save();
+      flowCtx.caseNumber = caseToEscalate.caseNumber;
+      flowCtx.caseStatus = caseToEscalate.status;
+      flowCtx.casePriority = caseToEscalate.priority;
+      flowCtx.caseSubject = caseToEscalate.subject;
+      void handleCaseStatusAutomationUpdate({ ownerId, supportCase: caseToEscalate }).catch(() => undefined);
+      void notifyConnectedSlack(
+        ownerId,
+        `⚠️ *Case escalated: ${caseToEscalate.caseNumber}*\n${caseToEscalate.subject}\nPriority: urgent. Please review this case.`,
+      ).catch(() => undefined);
+      replySegments.push(`Case *${caseToEscalate.caseNumber}* has been escalated to urgent priority. A support specialist has been alerted.`);
+    }
+  }
+  if (!caseOperation && (lowerNodeText.includes("support case") || lowerNodeText.includes("open case") || lowerNodeText.includes("ticket"))) {
+    try {
+      const newCase = await createSupportCaseForContact({
+        ownerId,
+        conversationId,
+        contactPhone,
+        contactName: contactName || "Customer",
+        subject: `${flowName}: ${inboundText.slice(0, 80)}`,
+        category: currentNode.title || "WhatsApp Support",
+        notes: Object.values(flowCtx).join(" | "),
+      });
+      flowCtx.caseNumber = newCase.caseNumber;
+      replySegments.push(`🎫 Support Case Created: *${newCase.caseNumber}*\nStatus: Open — Our team has received your case. Reply "${newCase.caseNumber}" anytime to check status.`);
+    } catch {
+      /* Non-fatal if case logging fails */
+    }
+  }
+  if (actionKind === "handover" || lowerNodeText.includes("handover") || lowerNodeText.includes("human") || lowerNodeText.includes("takeover")) {
+    switchToHuman = true;
+  }
+  return { switchToHuman };
+}
+
+export async function executeIncomingEcommerceFlowWebhook(params: {
+  flowId: string;
+  rawBody: Buffer;
+  headerSecret?: string;
+  querySecret?: string;
+  shopifyHmac?: string;
+  wooSignature?: string;
+}): Promise<{ dispatched: boolean; recipientPhone: string; flowName: string; messageId?: string; awaitingNodeId: string }> {
+  const flow = await WhatsAppFlowModel.findById(params.flowId);
+  if (!flow) {
+    throw new HttpError(404, "WhatsApp flow was not found.");
+  }
+  if (flow.status !== "active") {
+    throw new HttpError(409, "This WhatsApp flow is currently paused or draft. Activate it before triggering webhooks.");
+  }
+
+  const expectedSecret = String(flow.webhookSecret || "").trim();
+  const providedSecret = String(params.headerSecret || params.querySecret || "").trim();
+  if (expectedSecret) {
+    const expectedHmac = createHmac("sha256", expectedSecret).update(params.rawBody).digest("base64");
+    const directValid = providedSecret ? timingSafeEqualsText(providedSecret, expectedSecret) : false;
+    const shopifyHmacValid = params.shopifyHmac ? timingSafeEqualsText(params.shopifyHmac.trim(), expectedHmac) : false;
+    const wooSigValid = params.wooSignature ? timingSafeEqualsText(params.wooSignature.trim(), expectedHmac) : false;
+    if (!directValid && !shopifyHmacValid && !wooSigValid) {
+      throw new HttpError(401, "Invalid WhatsApp Flow webhook secret or signature.");
+    }
+  }
+
+  let payload: Record<string, unknown> = {};
+  try {
+    const rawText = params.rawBody.toString("utf8").trim();
+    payload = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+  } catch {
+    throw new HttpError(400, "Webhook body must be valid JSON.");
+  }
+
+  const pickNested = (obj: unknown, key: string): string => {
+    if (!obj || typeof obj !== "object") return "";
+    const val = (obj as Record<string, unknown>)[key];
+    return typeof val === "string" || typeof val === "number" ? String(val).trim() : "";
+  };
+
+  const customerObj = payload.customer as Record<string, unknown> | undefined;
+  const billingObj = (payload.billing || payload.billing_address) as Record<string, unknown> | undefined;
+  const shippingObj = payload.shipping_address as Record<string, unknown> | undefined;
+  const fulfillmentsArr = Array.isArray(payload.fulfillments) ? (payload.fulfillments as Array<Record<string, unknown>>) : [];
+  const lineItemsArr = Array.isArray(payload.line_items) ? (payload.line_items as Array<Record<string, unknown>>) : [];
+
+  const rawPhone =
+    pickNested(payload, "phone") ||
+    pickNested(payload, "customerPhone") ||
+    pickNested(payload, "contactPhone") ||
+    pickNested(payload, "to") ||
+    pickNested(customerObj, "phone") ||
+    pickNested(shippingObj, "phone") ||
+    pickNested(billingObj, "phone");
+
+  const phone = cleanPhoneNumber(rawPhone);
+  if (!phone || phone.replace(/\D/g, "").length < 7) {
+    throw new HttpError(400, "Webhook JSON must contain a customer phone number (phone, to, customer.phone, or billing.phone).");
+  }
+
+  const customerName =
+    pickNested(payload, "customer_name") ||
+    pickNested(payload, "customerName") ||
+    pickNested(payload, "name_customer") ||
+    [pickNested(customerObj, "first_name"), pickNested(customerObj, "last_name")].filter(Boolean).join(" ") ||
+    [pickNested(billingObj, "first_name"), pickNested(billingObj, "last_name")].filter(Boolean).join(" ") ||
+    pickNested(shippingObj, "name") ||
+    "Customer";
+
+  const connectedWaba = await getConnectedWhatsAppForOrg(flow.ownerId, flow.phoneNumberId || undefined);
+  if (!connectedWaba) {
+    throw new HttpError(400, "No active WhatsApp Business number is connected for this workspace.");
+  }
+
+  const orderNumRaw =
+    pickNested(payload, "order_number") ||
+    pickNested(payload, "orderNumber") ||
+    pickNested(payload, "name") ||
+    pickNested(payload, "number") ||
+    pickNested(payload, "id");
+  const firstFulfillment = fulfillmentsArr[0];
+  const trackingNumber =
+    pickNested(payload, "tracking_number") ||
+    pickNested(payload, "trackingNumber") ||
+    pickNested(firstFulfillment, "tracking_number");
+  const trackingUrl =
+    pickNested(payload, "tracking_url") ||
+    pickNested(payload, "trackingUrl") ||
+    pickNested(payload, "order_status_url") ||
+    pickNested(firstFulfillment, "tracking_url");
+
+  const itemsSummary =
+    pickNested(payload, "items_summary") ||
+    pickNested(payload, "itemsSummary") ||
+    lineItemsArr
+      .slice(0, 4)
+      .map((item) => `${String(item.title || item.name || "Item")} x${String(item.quantity || 1)}`)
+      .join(", ");
+
+  const currency = pickNested(payload, "currency") || "INR";
+  const totalPrice = pickNested(payload, "total_price") || pickNested(payload, "total") || pickNested(payload, "amount");
+
+  const flowCtx: Record<string, string> = {};
+  for (const [key, val] of Object.entries(payload)) {
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+      flowCtx[key] = String(val);
+    }
+  }
+  Object.assign(flowCtx, {
+    name: customerName,
+    phone,
+    storeName: pickNested(payload, "store_name") || pickNested(payload, "storeName") || (flow.ecommerceStoreProvider || ""),
+    orderNumber: orderNumRaw ? (orderNumRaw.startsWith("#") ? orderNumRaw : `#${orderNumRaw}`) : "",
+    orderStatus: pickNested(payload, "financial_status") || pickNested(payload, "order_status") || pickNested(payload, "status"),
+    fulfillmentStatus: pickNested(payload, "fulfillment_status") || pickNested(payload, "fulfillmentStatus") || pickNested(payload, "status"),
+    orderTotal: totalPrice ? `${currency} ${totalPrice}` : "",
+    trackingNumber,
+    trackingUrl,
+    cartUrl: pickNested(payload, "abandoned_checkout_url") || pickNested(payload, "cart_url") || pickNested(payload, "cartUrl"),
+    couponCode: pickNested(payload, "coupon_code") || pickNested(payload, "couponCode") || "SAVE10",
+    itemsSummary,
+  });
+
+  let conversation = await findWhatsAppConversationForLine(flow.ownerId, phone, connectedWaba.phoneNumberId);
+  if (!conversation) {
+    conversation = await WhatsAppConversationModel.create({
+      ownerId: flow.ownerId,
+      recipientPhoneNumberId: connectedWaba.phoneNumberId,
+      contactPhone: phone,
+      contactName: customerName,
+      mode: "ai",
+      unreadCount: 0,
+      lastMessageTimestamp: new Date(),
+    });
+  }
+
+  const nodes = (Array.isArray(flow.nodes) ? flow.nodes : []) as WhatsAppFlowNodeData[];
+  const edges = (Array.isArray(flow.edges) ? flow.edges : []) as WhatsAppFlowEdgeData[];
+  const triggerNode = nodes.find((n) => n.type === "trigger") || nodes[0];
+  let currentNode = triggerNode?.type === "trigger" ? nextFlowNodeAfter(nodes, edges, triggerNode.id) : triggerNode;
+
+  const replySegments: string[] = [];
+  const buttonOptions: Array<{ id: string; title: string }> = [];
+  let primaryMessageNode: WhatsAppFlowNodeData | undefined;
+  let awaitingNextReplyNodeId = "";
+  let scheduledResumeAt: Date | null = null;
+  let scheduledCancelOnReply = true;
+  let switchToHuman = false;
+  let flowMedia: { type: "image" | "document"; url: string } | null = null;
+  const touchedNodeIds = new Set<string>();
+  if (triggerNode?.id) touchedNodeIds.add(triggerNode.id);
+
+  for (let hop = 0; hop < 12 && currentNode; hop += 1) {
+    if (currentNode.id) touchedNodeIds.add(currentNode.id);
+    if (currentNode.type === "message") {
+      if (!primaryMessageNode) primaryMessageNode = currentNode;
+      const msgText = substituteFlowPlaceholders(
+        String(currentNode.description || currentNode.title || "").trim(),
+        flowCtx,
+        { contactName: customerName, contactPhone: phone, inboundMessage: flowCtx.message || flowCtx.orderNumber || "" },
+      );
+      const nextButtons = extractFlowButtonOptions(currentNode, msgText, buttonOptions);
+      buttonOptions.splice(0, buttonOptions.length, ...nextButtons);
+      if (currentNode.mediaType && currentNode.mediaUrl) {
+        try {
+          const mediaUrl = new URL(currentNode.mediaUrl);
+          if (mediaUrl.protocol === "https:" || mediaUrl.protocol === "http:") {
+            flowMedia = { type: currentNode.mediaType, url: mediaUrl.toString() };
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      if (msgText) replySegments.push(msgText);
+      const upcoming = nextFlowNodeAfter(nodes, edges, currentNode.id);
+      if (upcoming && (upcoming.type === "form" || upcoming.type === "delay" || (upcoming.type === "condition" && !isNonWaitingConditionNode(upcoming)))) {
+        awaitingNextReplyNodeId = upcoming.id || "";
+        if (upcoming.type === "delay") {
+          scheduledResumeAt = new Date(Date.now() + computeDelayMs(upcoming).ms);
+          scheduledCancelOnReply = upcoming.cancelOnReply !== false;
+        }
+        break;
+      }
+      currentNode = upcoming;
+    } else if (currentNode.type === "delay") {
+      awaitingNextReplyNodeId = currentNode.id || "";
+      scheduledResumeAt = new Date(Date.now() + computeDelayMs(currentNode).ms);
+      scheduledCancelOnReply = currentNode.cancelOnReply !== false;
+      break;
+    } else if (currentNode.type === "api_request" || (currentNode.type === "action" && currentNode.actionKind === "api_request")) {
+      await executeTwoWayApiNode(currentNode, flowCtx, {
+        contactName: customerName,
+        contactPhone: phone,
+        inboundText: flowCtx.message || flowCtx.orderNumber || "",
+      }).catch(() => {
+        flowCtx._lastApiOk = "false";
+      });
+      currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id);
+    } else if (currentNode.type === "form") {
+      replySegments.push(`📝 ${currentNode.title || "Quick Details"}:\n${currentNode.description || "Please reply to continue."}`);
+      awaitingNextReplyNodeId = currentNode.id || "";
+      break;
+    } else if (currentNode.type === "condition") {
+      if (isNonWaitingConditionNode(currentNode)) {
+        const resolved = resolveNonWaitingConditionTarget(currentNode, nodes, edges, flowCtx);
+        currentNode = resolved.targetNode;
+        continue;
+      }
+      awaitingNextReplyNodeId = currentNode.id || "";
+      break;
+    } else {
+      const actionResult = await executeFlowActionStep({
+        ownerId: flow.ownerId,
+        flowId: String(flow._id),
+        flowName: flow.name,
+        ecommerceStoreProvider: flow.ecommerceStoreProvider || undefined,
+        currentNode,
+        hasNextNode: Boolean(nextFlowNodeAfter(nodes, edges, currentNode.id)),
+        flowCtx,
+        replySegments,
+        contactPhone: phone,
+        contactName: customerName,
+        inboundText: flowCtx.message || flowCtx.orderNumber || "",
+        conversationId: String(conversation._id),
+      });
+      if (actionResult.switchToHuman) switchToHuman = true;
+      currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id);
+    }
+  }
+
+  const finalMessage = substituteFlowPlaceholders(
+    replySegments.join("\n\n").trim() || `Hello ${customerName}! Here is an update from ${flow.name}.`,
+    flowCtx,
+    { contactName: customerName, contactPhone: phone, inboundMessage: flowCtx.message || flowCtx.orderNumber || "" },
+  );
+
+  if (flowMedia) {
+    const mediaOpts: Parameters<typeof sendWhatsAppMessage>[3] =
+      flowMedia.type === "image" ? { type: "image", image: { link: flowMedia.url } } : { type: "document", document: { link: flowMedia.url } };
+    await sendWhatsAppMessage(connectedWaba.phoneNumberId, connectedWaba.accessToken, phone, mediaOpts).catch(() => undefined);
+  }
+
+  const builtMsg = buildWhatsAppSendOptionsForMessage({
+    bodyText: finalMessage,
+    primaryMessageNode,
+    buttonOptions,
+    flowCtx,
+    contactName: customerName,
+    contactPhone: phone,
+    inboundText: flowCtx.message || flowCtx.orderNumber || "",
+  });
+  const sendOptions = builtMsg.sendOptions;
+
+  const sendResult = await sendWhatsAppMessage(
+    connectedWaba.phoneNumberId,
+    connectedWaba.accessToken,
+    phone,
+    sendOptions,
+  );
+
+  await WhatsAppMessageModel.create({
+    ownerId: flow.ownerId,
+    conversationId: conversation._id,
+    direction: "outbound",
+    senderPhone: "Vozon Flow Automation",
+    recipientPhone: phone,
+    type: sendOptions.type === "interactive" ? "interactive" : sendOptions.type === "template" ? "template" : "text",
+    content: finalMessage,
+    status: "delivered",
+    metaMessageId: sendResult.messageId,
+  });
+
+  conversation.activeFlowId = awaitingNextReplyNodeId ? String(flow._id) : "";
+  conversation.activeFlowNodeId = awaitingNextReplyNodeId;
+  conversation.activeFlowContext = awaitingNextReplyNodeId ? flowCtx : {};
+  conversation.flowResumeAt = scheduledResumeAt;
+  conversation.flowWaitCancelOnReply = scheduledCancelOnReply;
+  if (switchToHuman) conversation.mode = "human";
+  conversation.lastMessageText = finalMessage;
+  conversation.lastMessageTimestamp = new Date();
+  await conversation.save();
+
+  flow.executionCount = (flow.executionCount || 0) + 1;
+  await flow.save();
+
+  if (touchedNodeIds.size > 0) {
+    const incStats: Record<string, number> = {};
+    for (const nid of touchedNodeIds) {
+      incStats[`nodeStats.${nid}.entered`] = 1;
+      if (nid !== awaitingNextReplyNodeId) incStats[`nodeStats.${nid}.completed`] = 1;
+    }
+    void WhatsAppFlowModel.updateOne({ _id: flow._id }, { $inc: incStats }).catch(() => undefined);
+  }
+
+  return {
+    dispatched: true,
+    recipientPhone: phone,
+    flowName: flow.name,
+    messageId: sendResult.messageId,
+    awaitingNodeId: awaitingNextReplyNodeId,
+  };
+}
+
+let flowDelayWorkerRunning = false;
+
+export async function processDueWhatsAppFlowDelays(limit = 50): Promise<{ processed: number }> {
+  if (flowDelayWorkerRunning) return { processed: 0 };
+  flowDelayWorkerRunning = true;
+  let processed = 0;
+  try {
+    const now = new Date();
+    for (let i = 0; i < limit; i += 1) {
+      const conversation = await WhatsAppConversationModel.findOneAndUpdate(
+        {
+          activeFlowId: { $ne: "" },
+          activeFlowNodeId: { $ne: "" },
+          flowResumeAt: { $lte: now, $ne: null },
+        },
+        { $set: { flowResumeAt: null } },
+        { new: true },
+      );
+      if (!conversation) break;
+
+      try {
+        const flow = await WhatsAppFlowModel.findOne({
+          _id: conversation.activeFlowId,
+          ownerId: conversation.ownerId,
+          status: "active",
+        });
+        if (!flow) {
+          conversation.activeFlowId = "";
+          conversation.activeFlowNodeId = "";
+          conversation.activeFlowContext = {};
+          await conversation.save();
+          continue;
+        }
+
+        const waba = await getConnectedWhatsAppForOrg(
+          flow.ownerId,
+          conversation.recipientPhoneNumberId || flow.phoneNumberId || undefined,
+        );
+        if (!waba) continue;
+
+        const nodes = (Array.isArray(flow.nodes) ? flow.nodes : []) as WhatsAppFlowNodeData[];
+        const edges = (Array.isArray(flow.edges) ? flow.edges : []) as WhatsAppFlowEdgeData[];
+        const flowCtx: Record<string, string> = {
+          ...((conversation.activeFlowContext as Record<string, string> | undefined) || {}),
+        };
+        const delayNode = nodes.find((n) => n.id === conversation.activeFlowNodeId);
+        let currentNode = delayNode ? nextFlowNodeAfter(nodes, edges, delayNode.id, "timeout") : undefined;
+
+        const replySegments: string[] = [];
+        const buttonOptions: Array<{ id: string; title: string }> = [];
+        let primaryMessageNode: WhatsAppFlowNodeData | undefined;
+        let awaitingNextReplyNodeId = "";
+        let scheduledResumeAt: Date | null = null;
+        let scheduledCancelOnReply = true;
+        let switchToHuman = false;
+        const contactName = conversation.contactName || "Customer";
+        const phone = conversation.contactPhone;
+        const touchedNodeIds = new Set<string>();
+        if (delayNode?.id) touchedNodeIds.add(delayNode.id);
+
+        for (let hop = 0; hop < 12 && currentNode; hop += 1) {
+          if (currentNode.id) touchedNodeIds.add(currentNode.id);
+          if (currentNode.type === "message") {
+            if (!primaryMessageNode) primaryMessageNode = currentNode;
+            const msgText = substituteFlowPlaceholders(
+              String(currentNode.description || currentNode.title || "").trim(),
+              flowCtx,
+              { contactName, contactPhone: phone, inboundMessage: "" },
+            );
+            const extractedButtons = extractFlowButtonOptions(currentNode, msgText, buttonOptions);
+            buttonOptions.splice(0, buttonOptions.length, ...extractedButtons);
+            if (msgText) replySegments.push(msgText);
+            const upcoming = nextFlowNodeAfter(nodes, edges, currentNode.id);
+            if (upcoming && (upcoming.type === "form" || upcoming.type === "delay" || (upcoming.type === "condition" && !isNonWaitingConditionNode(upcoming)))) {
+              awaitingNextReplyNodeId = upcoming.id || "";
+              if (upcoming.type === "delay") {
+                scheduledResumeAt = new Date(Date.now() + computeDelayMs(upcoming).ms);
+                scheduledCancelOnReply = upcoming.cancelOnReply !== false;
+              }
+              break;
+            }
+            currentNode = upcoming;
+          } else if (currentNode.type === "delay") {
+            awaitingNextReplyNodeId = currentNode.id || "";
+            scheduledResumeAt = new Date(Date.now() + computeDelayMs(currentNode).ms);
+            scheduledCancelOnReply = currentNode.cancelOnReply !== false;
+            break;
+          } else if (currentNode.type === "api_request" || (currentNode.type === "action" && currentNode.actionKind === "api_request")) {
+            await executeTwoWayApiNode(currentNode, flowCtx, { contactName, contactPhone: phone, inboundText: "" }).catch(() => {
+              flowCtx._lastApiOk = "false";
+            });
+            currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id);
+          } else if (currentNode.type === "form") {
+            replySegments.push(`📝 ${currentNode.title || "Quick Details"}:\n${currentNode.description || "Please reply to continue."}`);
+            awaitingNextReplyNodeId = currentNode.id || "";
+            break;
+          } else if (currentNode.type === "condition" && isNonWaitingConditionNode(currentNode)) {
+            const resolved = resolveNonWaitingConditionTarget(currentNode, nodes, edges, flowCtx);
+            currentNode = resolved.targetNode;
+            continue;
+          } else {
+            const actionResult = await executeFlowActionStep({
+              ownerId: flow.ownerId,
+              flowId: String(flow._id),
+              flowName: flow.name,
+              ecommerceStoreProvider: flow.ecommerceStoreProvider || undefined,
+              currentNode,
+              hasNextNode: Boolean(nextFlowNodeAfter(nodes, edges, currentNode.id)),
+              flowCtx,
+              replySegments,
+              contactPhone: phone,
+              contactName,
+              inboundText: "",
+              conversationId: String(conversation._id),
+            });
+            if (actionResult.switchToHuman) switchToHuman = true;
+            currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id);
+          }
+        }
+
+        if (replySegments.length > 0) {
+          const finalMsg = substituteFlowPlaceholders(replySegments.join("\n\n").trim(), flowCtx, {
+            contactName,
+            contactPhone: phone,
+            inboundMessage: "",
+          });
+          const built = buildWhatsAppSendOptionsForMessage({
+            bodyText: finalMsg,
+            primaryMessageNode,
+            buttonOptions,
+            flowCtx,
+            contactName,
+            contactPhone: phone,
+            inboundText: "",
+          });
+          const sent = await sendWhatsAppMessage(waba.phoneNumberId, waba.accessToken, phone, built.sendOptions);
+          await WhatsAppMessageModel.create({
+            ownerId: flow.ownerId,
+            conversationId: conversation._id,
+            direction: "outbound",
+            senderPhone: "Vozon Flow Automation",
+            recipientPhone: phone,
+            type: built.sendOptions.type === "interactive" ? "interactive" : built.sendOptions.type === "template" ? "template" : "text",
+            content: finalMsg,
+            status: "delivered",
+            metaMessageId: sent.messageId,
+          });
+          conversation.lastMessageText = finalMsg;
+          conversation.lastMessageTimestamp = new Date();
+        }
+
+        conversation.activeFlowId = awaitingNextReplyNodeId ? String(flow._id) : "";
+        conversation.activeFlowNodeId = awaitingNextReplyNodeId;
+        conversation.activeFlowContext = awaitingNextReplyNodeId ? flowCtx : {};
+        conversation.flowResumeAt = scheduledResumeAt;
+        conversation.flowWaitCancelOnReply = scheduledCancelOnReply;
+        if (switchToHuman) conversation.mode = "human";
+        await conversation.save();
+        if (touchedNodeIds.size > 0) {
+          const incStats: Record<string, number> = {};
+          for (const nid of touchedNodeIds) {
+            incStats[`nodeStats.${nid}.entered`] = 1;
+            if (nid !== awaitingNextReplyNodeId) incStats[`nodeStats.${nid}.completed`] = 1;
+          }
+          void WhatsAppFlowModel.updateOne({ _id: flow._id }, { $inc: incStats }).catch(() => undefined);
+        }
+        processed += 1;
+      } catch (err) {
+        console.warn("[WhatsApp Flow Delay] Resume error:", err instanceof Error ? err.message : err);
+      }
+    }
+  } finally {
+    flowDelayWorkerRunning = false;
+  }
+  return { processed };
 }

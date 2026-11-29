@@ -91,6 +91,15 @@ export type MetaBusinessPortfolio = {
   name: string;
 };
 
+export type WhatsAppInteractiveListSection = {
+  title?: string;
+  rows: Array<{
+    id: string;
+    title: string;
+    description?: string;
+  }>;
+};
+
 export type WhatsAppSendMessageOptions = {
   type?: "text" | "template" | "interactive" | "image" | "document";
   text?: string;
@@ -101,16 +110,80 @@ export type WhatsAppSendMessageOptions = {
     language: { code: string };
     components?: unknown[];
   };
-  interactive?: {
-    type: "button";
-    body: { text: string };
-    action: {
-      buttons: Array<{
-        type: "reply";
-        reply: { id: string; title: string };
-      }>;
-    };
-  };
+  interactive?:
+    | {
+        type: "button";
+        header?: { type: "text"; text: string };
+        body: { text: string };
+        footer?: { text: string };
+        action: {
+          buttons: Array<{
+            type: "reply";
+            reply: { id: string; title: string };
+          }>;
+        };
+      }
+    | {
+        type: "list";
+        header?: { type: "text"; text: string };
+        body: { text: string };
+        footer?: { text: string };
+        action: {
+          button: string;
+          sections: WhatsAppInteractiveListSection[];
+        };
+      }
+    | {
+        type: "cta_url";
+        header?: { type: "text"; text: string };
+        body: { text: string };
+        footer?: { text: string };
+        action: {
+          name: "cta_url";
+          parameters: {
+            display_text: string;
+            url: string;
+          };
+        };
+      }
+    | {
+        type: "product";
+        body?: { text: string };
+        footer?: { text: string };
+        action: {
+          catalog_id: string;
+          product_retailer_id: string;
+        };
+      }
+    | {
+        type: "product_list";
+        header: { type: "text"; text: string };
+        body: { text: string };
+        footer?: { text: string };
+        action: {
+          catalog_id: string;
+          sections: Array<{
+            title: string;
+            product_items: Array<{ product_retailer_id: string }>;
+          }>;
+        };
+      }
+    | {
+        type: "flow";
+        header?: { type: "text"; text: string };
+        body: { text: string };
+        footer?: { text: string };
+        action: {
+          name: "flow";
+          parameters: {
+            flow_message_version: string;
+            flow_token: string;
+            flow_id: string;
+            flow_cta: string;
+            flow_action?: "navigate" | "data_exchange";
+          };
+        };
+      };
 };
 
 export type WhatsAppTemplate = {

@@ -129,6 +129,8 @@ async function accessTokenForIntegration(integration: Awaited<ReturnType<typeof 
   let tokens: ShopifyTokens;
   try { tokens = JSON.parse(decryptSecret(integration.secretEncrypted)) as ShopifyTokens; }
   catch { throw new HttpError(409, "The saved Shopify connection is invalid. Reconnect the store."); }
+  const authMode = (integration.metadata as Record<string, unknown> | undefined)?.authMode;
+  if (authMode === "token" && tokens.accessToken) return { integration, tokens };
   if (tokens.expiresAt > Date.now() + 30_000) return { integration, tokens };
   if (tokens.refreshTokenExpiresAt <= Date.now() + 30_000) throw new HttpError(409, "Shopify authorization expired. Reconnect the store.");
   const shop = normalizeShopifyDomain(integration.accountId);

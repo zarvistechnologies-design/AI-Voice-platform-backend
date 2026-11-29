@@ -7,6 +7,7 @@ import {
   receiveWhatsAppWebhook,
   verifyWhatsAppWebhook,
 } from "../controllers/whatsappController.js";
+import { triggerWhatsAppFlowWebhook } from "../controllers/whatsappFeatureController.js";
 import { handleWorkspaceRazorpayWebhook } from "../services/whatsappProductionService.js";
 
 export const webhookRouter = Router();
@@ -50,4 +51,11 @@ webhookRouter.get("/whatsapp", verifyWhatsAppWebhook);
 
 // Meta WhatsApp Webhook event ingestion (POST)
 webhookRouter.post("/whatsapp", express.raw({ type: "application/json", limit: "1mb" }), asyncHandler(receiveWhatsAppWebhook));
+
+// WhatsApp Flow Webhook & E-Commerce trigger (Shopify, WooCommerce, Custom Store, Zapier, CRM)
+webhookRouter.post(
+  "/whatsapp-flow/:flowId",
+  express.raw({ type: ["application/json", "application/*+json"], limit: "1mb" }),
+  asyncHandler(triggerWhatsAppFlowWebhook),
+);
 

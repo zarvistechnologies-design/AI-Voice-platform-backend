@@ -1,8 +1,26 @@
+import { randomBytes } from "node:crypto";
 import { Types } from "mongoose";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { HttpError } from "../utils/httpError.js";
+import { env } from "../config/env.js";
 import { cleanPhoneNumber, createWabaTemplate, fetchWhatsAppMediaBytes, sendWhatsAppMessage, uploadWhatsAppTemplateHeaderSample } from "../services/whatsappService.js";
+import {
+  connectEcommerceStore,
+  disconnectEcommerceStore,
+  ecommerceProviders,
+  listConnectedEcommerceStores,
+  previewEcommerceStore,
+  registerStoreWebhooksForFlow,
+  type EcommerceProvider,
+} from "../services/ecommerceIntegrationService.js";
+import {
+  buildWhatsAppFlowDraftFromPrompt,
+  executeTwoWayApiNode,
+  simulateWhatsAppFlowStep,
+  type WhatsAppFlowDefinition,
+} from "../services/whatsappFlowBuilderService.js";
+import { executeIncomingEcommerceFlowWebhook } from "../services/whatsappWebhookService.js";
 import {
   createSupportCaseForContact,
   generateWhatsAppAiReply,
@@ -1441,12 +1459,36 @@ export async function listWhatsAppFlows(request: AuthenticatedRequest, response:
     flows = await WhatsAppFlowModel.find({ ownerId }).sort({ createdAt: -1 });
   }
 
-  response.status(200).json({ ok: true, flows });
+  for (const flow of flows) {
+    if (!flow.webhookSecret) {
+      flow.webhookSecret = randomBytes(18).toString("hex");
+      await flow.save();
+    }
+  }
+
+  response.status(200).json({
+    ok: true,
+    flows,
+    publicWebhookBaseUrl: env.backendPublicUrl.replace(/\/$/, ""),
+  });
 }
 
 export async function saveWhatsAppFlow(request: AuthenticatedRequest, response: Response) {
   const ownerId = orgId(request);
-  const { id, _id, name, description, triggerType, triggerKeyword, phoneNumberId, status, nodes, edges } = request.body;
+  const {
+    id,
+    _id,
+    name,
+    description,
+    triggerType,
+    triggerKeyword,
+    phoneNumberId,
+    ecommerceStoreProvider,
+    settings,
+    status,
+    nodes,
+    edges,
+  } = request.body;
   const flowId = id || _id;
 
   if (!name) throw new HttpError(400, "Flow name is required.");
@@ -1462,11 +1504,30 @@ export async function saveWhatsAppFlow(request: AuthenticatedRequest, response: 
     if (!linkedNumber) throw new HttpError(400, "Choose a WhatsApp number connected to this workspace.");
   }
 
+  const assignedStoreProvider = typeof ecommerceStoreProvider === "string" ? ecommerceStoreProvider.trim() : "";
+  const sanitizedSettings = settings && typeof settings === "object" ? settings : {};
+
   let flow;
   if (flowId) {
+    const existing = await WhatsAppFlowModel.findOne({ _id: flowId, ownerId }).select("webhookSecret").lean();
+    if (!existing) throw new HttpError(404, "Flow not found.");
     flow = await WhatsAppFlowModel.findOneAndUpdate(
       { _id: flowId, ownerId },
-      { $set: { name, description, triggerType, triggerKeyword, phoneNumberId: assignedPhoneNumberId, status, nodes, edges } },
+      {
+        $set: {
+          name,
+          description,
+          triggerType,
+          triggerKeyword: typeof triggerKeyword === "string" ? triggerKeyword.trim() : "",
+          phoneNumberId: assignedPhoneNumberId,
+          ecommerceStoreProvider: assignedStoreProvider,
+          settings: sanitizedSettings,
+          status,
+          nodes,
+          edges,
+          webhookSecret: existing.webhookSecret || randomBytes(18).toString("hex"),
+        },
+      },
       { new: true },
     );
   } else {
@@ -1475,8 +1536,11 @@ export async function saveWhatsAppFlow(request: AuthenticatedRequest, response: 
       name,
       description: description || "",
       triggerType: triggerType || "keyword",
-      triggerKeyword: triggerKeyword?.toUpperCase() || "",
+      triggerKeyword: typeof triggerKeyword === "string" ? triggerKeyword.trim() : "",
       phoneNumberId: assignedPhoneNumberId,
+      ecommerceStoreProvider: assignedStoreProvider,
+      settings: sanitizedSettings,
+      webhookSecret: randomBytes(18).toString("hex"),
       status: status || "active",
       nodes: Array.isArray(nodes) ? nodes : [],
       edges: Array.isArray(edges) ? edges : [],
@@ -1491,4 +1555,186 @@ export async function deleteWhatsAppFlow(request: AuthenticatedRequest, response
   const { id } = request.params;
   await WhatsAppFlowModel.findOneAndDelete({ _id: id, ownerId });
   response.status(200).json({ ok: true, message: "Flow deleted." });
+}
+
+export async function duplicateWhatsAppFlow(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const original = await WhatsAppFlowModel.findOne({ _id: request.params.id, ownerId }).lean();
+  if (!original) throw new HttpError(404, "Flow not found.");
+  const flow = await WhatsAppFlowModel.create({
+    ownerId,
+    name: `${original.name} (Copy)`,
+    description: original.description || "",
+    phoneNumberId: original.phoneNumberId || "",
+    triggerType: original.triggerType || "keyword",
+    triggerKeyword: original.triggerKeyword || "",
+    ecommerceStoreProvider: original.ecommerceStoreProvider || "",
+    settings: original.settings || {},
+    webhookSecret: randomBytes(18).toString("hex"),
+    status: "draft",
+    nodes: Array.isArray(original.nodes) ? original.nodes : [],
+    edges: Array.isArray(original.edges) ? original.edges : [],
+  });
+  response.status(200).json({ ok: true, flow });
+}
+
+export async function rotateWhatsAppFlowSecret(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const nextSecret = randomBytes(18).toString("hex");
+  const flow = await WhatsAppFlowModel.findOneAndUpdate(
+    { _id: request.params.id, ownerId },
+    { $set: { webhookSecret: nextSecret } },
+    { new: true },
+  );
+  if (!flow) throw new HttpError(404, "Flow not found.");
+  response.status(200).json({ ok: true, flow });
+}
+
+export async function generateWhatsAppFlowDraftHandler(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const prompt = String(request.body?.prompt || "").trim();
+  if (!prompt) throw new HttpError(400, "Enter a description of the WhatsApp flow you want to build.");
+  const preferredStore = typeof request.body?.preferredStore === "string" ? request.body.preferredStore.trim() : "";
+  const stores = await listConnectedEcommerceStores(ownerId).catch(() => []);
+  const connectedStore = stores.find((s) => s.connected && (!preferredStore || s.provider === preferredStore));
+  const draft = await buildWhatsAppFlowDraftFromPrompt(prompt, {
+    preferredStore: connectedStore?.provider || preferredStore,
+    storeName: connectedStore?.storeName || "",
+  });
+  response.status(200).json({ ok: true, draft });
+}
+
+export async function simulateWhatsAppFlowHandler(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const { flowId, flow: inlineFlow, messageText, contactName, contactPhone, awaitingNodeId, fastForwardDelay, flowCtx } = request.body || {};
+
+  let targetFlow: WhatsAppFlowDefinition | null = null;
+  if (inlineFlow && Array.isArray(inlineFlow.nodes)) {
+    targetFlow = inlineFlow as WhatsAppFlowDefinition;
+  } else if (flowId) {
+    const stored = await WhatsAppFlowModel.findOne({ _id: String(flowId), ownerId }).lean();
+    if (!stored) throw new HttpError(404, "Flow not found.");
+    targetFlow = stored as unknown as WhatsAppFlowDefinition;
+  }
+  if (!targetFlow) {
+    throw new HttpError(400, "Provide a saved flowId or draft flow definition to simulate.");
+  }
+
+  const simulation = await simulateWhatsAppFlowStep(ownerId, targetFlow, {
+    messageText: String(messageText || ""),
+    contactName: typeof contactName === "string" ? contactName : undefined,
+    contactPhone: typeof contactPhone === "string" ? contactPhone : undefined,
+    awaitingNodeId: typeof awaitingNodeId === "string" ? awaitingNodeId : undefined,
+    fastForwardDelay: Boolean(fastForwardDelay),
+    flowCtx: flowCtx && typeof flowCtx === "object" ? (flowCtx as Record<string, string>) : undefined,
+  });
+
+  response.status(200).json({ ok: true, simulation });
+}
+
+export async function testFlowApiNodeHandler(request: AuthenticatedRequest, response: Response) {
+  orgId(request);
+  const { node, sampleCtx } = request.body || {};
+  if (!node || typeof node !== "object") {
+    throw new HttpError(400, "API Request node settings are required.");
+  }
+  const ctx: Record<string, string> =
+    sampleCtx && typeof sampleCtx === "object" ? { ...(sampleCtx as Record<string, string>) } : {};
+  const result = await executeTwoWayApiNode(
+    node as Parameters<typeof executeTwoWayApiNode>[0],
+    ctx,
+    { contactName: "Alex Rivera", contactPhone: "+919876543210", inboundText: "test" },
+  );
+  response.status(200).json({ ok: true, result, updatedCtx: ctx });
+}
+
+export async function registerStoreWebhooksForFlowHandler(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const flow = await WhatsAppFlowModel.findOne({ _id: request.params.id, ownerId });
+  if (!flow) throw new HttpError(404, "Flow not found.");
+  if (!flow.webhookSecret) {
+    flow.webhookSecret = randomBytes(18).toString("hex");
+    await flow.save();
+  }
+  const baseUrl = String(request.body?.publicBaseUrl || env.backendPublicUrl || "").trim().replace(/\/$/, "");
+  if (!baseUrl || !baseUrl.startsWith("https://")) {
+    throw new HttpError(
+      400,
+      "A public HTTPS backend URL is required so Shopify/WooCommerce can deliver webhooks. Set BACKEND_PUBLIC_URL or enter an HTTPS tunnel URL.",
+    );
+  }
+  const webhookUrl = `${baseUrl}/api/webhooks/whatsapp-flow/${String(flow._id)}?secret=${encodeURIComponent(flow.webhookSecret)}`;
+  const registration = await registerStoreWebhooksForFlow(ownerId, {
+    provider: typeof request.body?.provider === "string" ? request.body.provider : flow.ecommerceStoreProvider || undefined,
+    webhookUrl,
+    topics: Array.isArray(request.body?.topics) ? request.body.topics.map(String) : undefined,
+  });
+  response.status(200).json({ ok: true, webhookUrl, registration });
+}
+
+// ----------------------------------------------------
+// 8. E-Commerce Store Hub (Shopify, WooCommerce, Custom Store API)
+// ----------------------------------------------------
+function parseEcommerceProvider(raw: unknown): EcommerceProvider {
+  const val = String(raw || "").trim() as EcommerceProvider;
+  if (!ecommerceProviders.includes(val)) {
+    throw new HttpError(400, `Unsupported store provider. Choose one of: ${ecommerceProviders.join(", ")}.`);
+  }
+  return val;
+}
+
+export async function listEcommerceStoresHandler(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const stores = await listConnectedEcommerceStores(ownerId);
+  response.status(200).json({ ok: true, stores });
+}
+
+export async function connectEcommerceStoreHandler(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const provider = parseEcommerceProvider(request.body?.provider);
+  const store = await connectEcommerceStore(ownerId, {
+    provider,
+    storeName: typeof request.body?.storeName === "string" ? request.body.storeName : undefined,
+    storeUrl: typeof request.body?.storeUrl === "string" ? request.body.storeUrl : undefined,
+    accessToken: typeof request.body?.accessToken === "string" ? request.body.accessToken : undefined,
+    consumerKey: typeof request.body?.consumerKey === "string" ? request.body.consumerKey : undefined,
+    consumerSecret: typeof request.body?.consumerSecret === "string" ? request.body.consumerSecret : undefined,
+    platformLabel: typeof request.body?.platformLabel === "string" ? request.body.platformLabel : undefined,
+    authHeaderName: typeof request.body?.authHeaderName === "string" ? request.body.authHeaderName : undefined,
+    productsEndpoint: typeof request.body?.productsEndpoint === "string" ? request.body.productsEndpoint : undefined,
+    ordersEndpoint: typeof request.body?.ordersEndpoint === "string" ? request.body.ordersEndpoint : undefined,
+    mode: request.body?.mode === "webhook" ? "webhook" : request.body?.mode === "api" ? "api" : undefined,
+  });
+  response.status(200).json({ ok: true, store });
+}
+
+export async function disconnectEcommerceStoreHandler(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const provider = parseEcommerceProvider(request.params.provider);
+  await disconnectEcommerceStore(ownerId, provider);
+  response.status(200).json({ ok: true, message: `${provider} store disconnected.` });
+}
+
+export async function previewEcommerceStoreHandler(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const provider = parseEcommerceProvider(request.params.provider);
+  const preview = await previewEcommerceStore(ownerId, provider);
+  response.status(200).json({ ok: true, preview });
+}
+
+export async function triggerWhatsAppFlowWebhook(request: AuthenticatedRequest, response: Response) {
+  const flowId = String(request.params.flowId || "").trim();
+  if (!flowId) throw new HttpError(400, "Flow ID is required.");
+  const rawBody = Buffer.isBuffer(request.body)
+    ? request.body
+    : Buffer.from(JSON.stringify(request.body || {}));
+  const result = await executeIncomingEcommerceFlowWebhook({
+    flowId,
+    rawBody,
+    headerSecret: String(request.header("x-webhook-secret") || request.header("x-vozon-secret") || ""),
+    querySecret: String(request.query.secret || ""),
+    shopifyHmac: String(request.header("x-shopify-hmac-sha256") || ""),
+    wooSignature: String(request.header("x-wc-webhook-signature") || ""),
+  });
+  response.status(200).json({ ok: true, ...result });
 }
