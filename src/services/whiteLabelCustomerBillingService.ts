@@ -538,21 +538,38 @@ export async function razorpayOrderForWhiteLabelCustomer(orgId: string) {
     const current = await WhiteLabelCustomerInvoiceModel.findById(invoice._id);
     if (current?.status === "paid") return { account, invoice: current, order: null, credentials };
     if (current?.razorpayOrderId) {
-      return {
-        account,
-        invoice: current,
-        order: await razorpayRequest<WhiteLabelCustomerRazorpayOrder>(`/orders/${encodeURIComponent(current.razorpayOrderId)}`, { credentials }),
-        credentials,
-      };
+      const existingOrder = await retrieveWhiteLabelCustomerOrder(current, credentials);
+      if (existingOrder) return { account, invoice: current, order: existingOrder, credentials };
+      return razorpayOrderForWhiteLabelCustomer(orgId);
     }
     throw new HttpError(409, "Retail checkout changed concurrently. Please retry.");
   }
-  return {
-    account,
-    invoice,
-    order: await razorpayRequest<WhiteLabelCustomerRazorpayOrder>(`/orders/${encodeURIComponent(invoice.razorpayOrderId)}`, { credentials }),
-    credentials,
-  };
+  const existingOrder = await retrieveWhiteLabelCustomerOrder(invoice, credentials);
+  if (existingOrder) return { account, invoice, order: existingOrder, credentials };
+  return razorpayOrderForWhiteLabelCustomer(orgId);
+}
+
+async function retrieveWhiteLabelCustomerOrder(
+  invoice: { _id: unknown; razorpayOrderId?: string | null },
+  credentials: { keyId: string; keySecret: string },
+) {
+  const orderId = invoice.razorpayOrderId;
+  if (!orderId) return null;
+  try {
+    return await razorpayRequest<WhiteLabelCustomerRazorpayOrder>(
+      `/orders/${encodeURIComponent(orderId)}`,
+      { credentials },
+    );
+  } catch (error) {
+    if (!(error instanceof HttpError) || !/id provided does not exist/i.test(error.message)) {
+      throw error;
+    }
+    await WhiteLabelCustomerInvoiceModel.updateOne(
+      { _id: invoice._id, razorpayOrderId: orderId, status: { $in: ["open", "past_due"] } },
+      { $unset: { razorpayOrderId: "" } },
+    );
+    return null;
+  }
 }
 
 export async function settleWhiteLabelCustomerOrder(
