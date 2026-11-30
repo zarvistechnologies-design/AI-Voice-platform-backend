@@ -1,4 +1,4 @@
-import { tokenize, tts } from "@livekit/agents";
+import { tokenize, tts, type TTSMetrics } from "@livekit/agents";
 
 const terminalPunctuation = /[.!?…।॥。！？؟]["'”’)\]}]*\s*$/u;
 
@@ -35,6 +35,20 @@ export class LowLatencySentenceTokenizer extends tokenize.SentenceTokenizer {
 export class LowLatencyTtsStreamAdapter extends tts.StreamAdapter {
   constructor(private readonly delegate: tts.TTS) {
     super(delegate, new LowLatencySentenceTokenizer());
+  }
+
+  override emit<E extends keyof tts.TTSCallbacks>(
+    event: E,
+    ...args: Parameters<tts.TTSCallbacks[E]>
+  ): boolean {
+    // LiveKit emits both the individual ChunkedStream request metrics and a
+    // synthetic streamed summary on the same delegate. Only actual requests
+    // represent provider usage; forwarding both doubles characters/audio and
+    // can also bill buffered text that was never sent before an interruption.
+    if (event === "metrics_collected" && (args[0] as TTSMetrics).streamed) {
+      return false;
+    }
+    return super.emit(event, ...args);
   }
 
   override get model() {
