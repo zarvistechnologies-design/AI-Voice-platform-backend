@@ -2723,6 +2723,7 @@ function createTts(runtime: AgentRuntime) {
         speed: runtime.voiceSpeed,
         pitch: runtime.voicePitch,
       }),
+      { maxAudioAheadMs: 500, maxPhraseCharacters: 160 },
     );
   }
   return createOpenAiTts(runtime);
@@ -2933,10 +2934,9 @@ function createPipelineSession(
       ...runtimeTurnHandling(runtime, pipelineTurnDetection(strategy), strategy),
       preemptiveGeneration: {
         enabled: true,
-        // Synthesize as soon as a stable/preflight transcript is available.
-        // LiveKit only schedules matching speculative output after the turn is
-        // committed, and cancels it if language or context changed.
-        preemptiveTts: true,
+        // Keep LLM preflight, but defer paid Murf synthesis until the user's
+        // turn is committed so discarded speculative replies do not cost TTS.
+        preemptiveTts: runtime.ttsProvider !== "murf",
         maxSpeechDuration: 15_000,
         maxRetries: 2,
       },

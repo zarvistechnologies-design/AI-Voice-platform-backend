@@ -11,21 +11,23 @@ import {
 } from "@livekit/agents";
 import { AudioFrame } from "@livekit/rtc-node";
 
-import { LowLatencyTtsStreamAdapter } from "../src/services/lowLatencyTtsService.js";
+import { LowLatencyTtsStreamAdapter, type HttpTtsBufferOptions } from "../src/services/lowLatencyTtsService.js";
 import { calculateCallCost } from "../src/services/modelPricingService.js";
 import { MurfTTS } from "../src/services/murfTtsService.js";
 
 initializeLogger({ pretty: false });
 
-function murfFixture(t: TestContext) {
+function murfFixture(t: TestContext, bufferOptions: HttpTtsBufferOptions = {}) {
   const requestedTexts: string[] = [];
+  const requestedAt: number[] = [];
   t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
     requestedTexts.push(JSON.parse(String(init.body)).text);
+    requestedAt.push(performance.now());
     // 100 ms of 24 kHz, mono, 16-bit PCM for each actual provider request.
     return new Response(new Uint8Array(4800), { status: 200 });
   });
   const provider = new MurfTTS({ apiKey: "mock-key", voice: "en-IN-isha" });
-  const adapter = new LowLatencyTtsStreamAdapter(provider);
+  const adapter = new LowLatencyTtsStreamAdapter(provider, bufferOptions);
   const collector = new ModelUsageCollector();
   const metrics: TTSMetrics[] = [];
   adapter.on("metrics_collected", (metric) => {
@@ -33,7 +35,7 @@ function murfFixture(t: TestContext) {
     collector.collect(metric);
   });
   t.after(() => adapter.close());
-  return { adapter, provider, requestedTexts, collector, metrics };
+  return { adapter, provider, requestedTexts, requestedAt, collector, metrics };
 }
 
 async function drain(stream: tts.SynthesizeStream) {
@@ -187,4 +189,105 @@ test("token-priced HTTP providers retain their actual request token usage", asyn
   assert.equal(usage[0].inputTokens, 14);
   assert.equal(usage[0].outputTokens, 22);
   assert.equal(usage[0].audioDurationMs, 200);
+});
+
+test("paced Murf synthesis defers later paid requests until the audio lead is small", async (t) => {
+  const fixture = murfFixture(t, { maxAudioAheadMs: 10 });
+  const stream = fixture.adapter.stream();
+  t.after(() => stream.close());
+  stream.pushText("We can help you today. Let me check your appointment. Your booking is confirmed.");
+  stream.endInput();
+  assert.equal(await drain(stream), 7200);
+
+  assert.equal(fixture.requestedTexts.length, 3);
+  // Each fake request generates 100 ms of audio, leaving a 90 ms wait before
+  // the next request. Allow timer rounding, without imposing a speed deadline.
+  assert.ok(fixture.requestedAt[1] - fixture.requestedAt[0] >= 70);
+  assert.ok(fixture.requestedAt[2] - fixture.requestedAt[1] >= 70);
+  assertMurfUsage(fixture);
+});
+
+test("interrupting paced Murf synthesis cancels queued sentences before sending them", async (t) => {
+  const fixture = murfFixture(t, { maxAudioAheadMs: 0 });
+  const stream = fixture.adapter.stream();
+  const finished = drain(stream);
+  const firstRequest = once(fixture.adapter, "metrics_collected");
+  stream.pushText("We can help you today. Let me check your appointment. Your booking is confirmed.");
+  stream.endInput();
+  await firstRequest;
+  stream.close();
+  await finished;
+
+  assert.deepEqual(fixture.requestedTexts, ["We can help you today."]);
+  assertMurfUsage(fixture);
+});
+
+test("paced Murf closed before startup sends no requests", async (t) => {
+  const fixture = murfFixture(t, { maxAudioAheadMs: 0 });
+  const stream = fixture.adapter.stream();
+  stream.pushText("We can help you today.");
+  stream.close();
+  assert.equal(await drain(stream), 0);
+  assert.deepEqual(fixture.requestedTexts, []);
+  assert.deepEqual(fixture.collector.flatten(), []);
+});
+
+test("paced Murf splits long sentences into bounded phrases with aligned transcripts", async (t) => {
+  const fixture = murfFixture(t, { maxAudioAheadMs: 500, maxPhraseCharacters: 50 });
+  const stream = fixture.adapter.stream();
+  t.after(() => stream.close());
+  const text = "Please tell me which location you prefer and the most convenient day for a visit so that we can arrange an appointment with our team.";
+  stream.pushText(text);
+  stream.endInput();
+  const phrases: string[] = [];
+  const startTimes: number[] = [];
+  for await (const event of stream) {
+    if (event === tts.SynthesizeStream.END_OF_STREAM) continue;
+    const timed = event.frame.userdata["lk.timed_transcripts"] as {text: string; startTime: number}[] | undefined;
+    if (timed) {
+      phrases.push(timed[0].text);
+      startTimes.push(timed[0].startTime);
+    }
+  }
+  assert.ok(fixture.requestedTexts.length > 1);
+  assert.ok(fixture.requestedTexts.every((phrase) => phrase.length <= 50));
+  assert.equal(fixture.requestedTexts.join(" "), text);
+  assert.deepEqual(phrases, fixture.requestedTexts);
+  startTimes.forEach((time, index) => assert.ok(Math.abs(time - index / 10) < 0.00001));
+  assertMurfUsage(fixture);
+});
+
+test("interrupting paced Murf aborts an in-flight HTTP body and skips subsequent phrases", async (t) => {
+  let requests = 0;
+  let aborted = false;
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests++;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(9600));
+        init.signal?.addEventListener("abort", () => {
+          aborted = true;
+          controller.error(new DOMException("Request aborted", "AbortError"));
+        }, { once: true });
+      },
+    }));
+  });
+  const adapter = new LowLatencyTtsStreamAdapter(new MurfTTS({ apiKey: "mock-key" }), { maxAudioAheadMs: 0 });
+  t.after(() => adapter.close());
+  const stream = adapter.stream();
+  t.after(() => stream.close());
+  let receivedFirstFrame!: () => void;
+  const firstFrame = new Promise<void>((resolve) => { receivedFirstFrame = resolve; });
+  const finished = (async () => {
+    for await (const event of stream) {
+      if (event !== tts.SynthesizeStream.END_OF_STREAM) receivedFirstFrame();
+    }
+  })();
+  stream.pushText("We can help you today. Let me check your appointment.");
+  stream.endInput();
+  await firstFrame;
+  stream.close();
+  await finished;
+  assert.equal(requests, 1);
+  assert.equal(aborted, true);
 });
