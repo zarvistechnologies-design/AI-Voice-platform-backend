@@ -32,6 +32,24 @@ const phoneNumberSchema = new Schema(
     dispatchRuleId: { type: String, trim: true, default: "" },
     provider: { type: String, trim: true, default: "Vobiz" },
     providerNumberId: { type: String, trim: true, default: "" },
+    sipConfig: {
+      type: new Schema(
+        {
+          terminationUri: { type: String, trim: true, default: "" },
+          authUsername: { type: String, trim: true, default: "" },
+          inboundSipUri: { type: String, trim: true, default: "" },
+          transport: { type: String, trim: true, default: "" },
+          outboundDialFormat: {
+            type: String,
+            enum: ["", "e164", "strip_plus", "national_10"],
+            default: "",
+          },
+          outboundCountryCode: { type: String, trim: true, default: "" },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     monthlyFee: { type: Number, min: 0, default: 0 },
     currency: { type: String, trim: true, default: "INR" },
     status: {

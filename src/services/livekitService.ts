@@ -29,6 +29,7 @@ import { CallDetailRecordModel } from "../models/CallDetailRecord.js";
 import { PhoneNumberModel } from "../models/PhoneNumber.js";
 import type { VoiceAgentDocument } from "../models/VoiceAgent.js";
 import { HttpError } from "../utils/httpError.js";
+import { formatSipOutboundDestination } from "../utils/phoneNumber.js";
 import {
     completeCall,
     createCallRecord,
@@ -1387,9 +1388,14 @@ export async function startOutboundCall(
     // suspended after the check.
     await options.callAdmission.assertHeld();
     dialAttempted = true;
+    const sipDialDestination = formatSipOutboundDestination(destination, {
+      fromNumber,
+      outboundDialFormat: admittedPhone.sipConfig?.outboundDialFormat,
+      outboundCountryCode: admittedPhone.sipConfig?.outboundCountryCode,
+    });
     const participant = await sip.createSipParticipant(
       outboundTrunkId,
-      destination,
+      sipDialDestination,
       name,
       {
         fromNumber,

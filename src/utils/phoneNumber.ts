@@ -25,3 +25,49 @@ export function normalizeE164(value: unknown) {
   const normalized = `+${body.replace(/\D/g, "")}`;
   return e164Pattern.test(normalized) ? normalized : "";
 }
+
+export type SipOutboundDialFormat = "" | "e164" | "strip_plus" | "national_10";
+
+function inferNationalCountryCode(fromNumber: string, explicitCode?: string) {
+  const cleanedExplicit = (explicitCode ?? "").replace(/\D/g, "");
+  if (cleanedExplicit) return cleanedExplicit;
+  const fromDigits = fromNumber.trim();
+  if (/^\+91\d{10}$/.test(fromDigits)) return "91";
+  if (/^\+1\d{10}$/.test(fromDigits)) return "1";
+  return "";
+}
+
+/**
+ * Formats an E.164 destination number for SIP INVITE signaling when a custom
+ * SIP trunk requires local 10-digit dialing or digits without a leading '+'.
+ */
+export function formatSipOutboundDestination(
+  destination: string,
+  options: {
+    fromNumber?: string;
+    outboundDialFormat?: SipOutboundDialFormat | string | null;
+    outboundCountryCode?: string | null;
+  } = {},
+) {
+  const trimmed = destination.trim();
+  if (!trimmed) return "";
+
+  const format = (options.outboundDialFormat ?? "").trim();
+  if (!format || format === "e164") return trimmed;
+  if (format === "strip_plus") return trimmed.startsWith("+") ? trimmed.slice(1) : trimmed;
+
+  if (format === "national_10") {
+    const countryCode = inferNationalCountryCode(
+      options.fromNumber ?? "",
+      options.outboundCountryCode ?? "",
+    );
+    const digits = trimmed.startsWith("+") ? trimmed.slice(1).replace(/\D/g, "") : trimmed.replace(/\D/g, "");
+    if (countryCode && digits.startsWith(countryCode)) {
+      const localDigits = digits.slice(countryCode.length);
+      if (localDigits.length === 10) return localDigits;
+    }
+    return trimmed;
+  }
+
+  return trimmed;
+}
