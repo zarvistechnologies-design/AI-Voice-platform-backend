@@ -275,10 +275,49 @@ export async function getVobizCredentials(ownerId: string): Promise<VobizCredent
       "Your saved Vobiz credentials can no longer be decrypted. Restore the original INTEGRATION_ENCRYPTION_KEY or disconnect and reconnect your Vobiz account.",
     );
   }
+  const metadata = integration.metadata && typeof integration.metadata === "object"
+    ? integration.metadata as Record<string, unknown>
+    : {};
+  const sipUsername = typeof metadata.sipUsername === "string" ? metadata.sipUsername.trim() : "";
+  const sipCredentialId = typeof metadata.sipCredentialId === "string" ? metadata.sipCredentialId.trim() : "";
+  const sipPasswordEncrypted = typeof metadata.sipPasswordEncrypted === "string" ? metadata.sipPasswordEncrypted : "";
+  let sipPassword = "";
+  if (sipUsername && sipPasswordEncrypted) {
+    try {
+      sipPassword = decryptSecret(sipPasswordEncrypted);
+    } catch {
+      sipPassword = "";
+    }
+  }
   return {
     authId: integration.accountId,
     authToken,
+    ...(sipUsername && sipPassword
+      ? {
+          sipUsername,
+          sipPassword,
+          ...(sipCredentialId ? { sipCredentialId } : {}),
+        }
+      : {}),
   };
+}
+
+export async function saveVobizSipCredentials(
+  ownerId: string,
+  authId: string,
+  sip: { sipUsername: string; sipPassword: string; sipCredentialId?: string },
+) {
+  if (!sip.sipUsername.trim() || !sip.sipPassword) return;
+  await ProviderIntegrationModel.updateOne(
+    { ownerId, provider: "vobiz", accountId: authId },
+    {
+      $set: {
+        "metadata.sipUsername": sip.sipUsername.trim(),
+        "metadata.sipCredentialId": sip.sipCredentialId?.trim() ?? "",
+        "metadata.sipPasswordEncrypted": encryptSecret(sip.sipPassword),
+      },
+    },
+  );
 }
 
 export async function connectVobiz(
@@ -286,8 +325,23 @@ export async function connectVobiz(
   credentials: VobizCredentials,
   options: { verifiedOwnedNumberCount?: number } = {},
 ) {
+  const existing = await ProviderIntegrationModel.findOne({ ownerId, provider: "vobiz" }).lean();
+  const existingMeta = existing?.accountId === credentials.authId
+    && existing?.metadata
+    && typeof existing.metadata === "object"
+    ? existing.metadata as Record<string, unknown>
+    : {};
   const ownedNumberCount = options.verifiedOwnedNumberCount
     ?? (await listVobizOwnedNumbers(credentials, 1, 1)).total;
+  const nextMetadata: Record<string, unknown> = {
+    ...existingMeta,
+    ownedNumberCount,
+  };
+  if (credentials.sipUsername && credentials.sipPassword) {
+    nextMetadata.sipUsername = credentials.sipUsername.trim();
+    nextMetadata.sipCredentialId = credentials.sipCredentialId?.trim() ?? "";
+    nextMetadata.sipPasswordEncrypted = encryptSecret(credentials.sipPassword);
+  }
   const integration = await ProviderIntegrationModel.findOneAndUpdate(
     { ownerId, provider: "vobiz" },
     {
@@ -297,7 +351,7 @@ export async function connectVobiz(
       secretEncrypted: encryptSecret(credentials.authToken),
       status: "connected",
       lastVerifiedAt: new Date(),
-      metadata: { ownedNumberCount },
+      metadata: nextMetadata,
     },
     { new: true, upsert: true, runValidators: true },
   );

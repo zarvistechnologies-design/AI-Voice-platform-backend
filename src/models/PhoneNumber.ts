@@ -37,6 +37,7 @@ const phoneNumberSchema = new Schema(
         {
           terminationUri: { type: String, trim: true, default: "" },
           authUsername: { type: String, trim: true, default: "" },
+          authPasswordEncrypted: { type: String, default: "", select: false },
           inboundSipUri: { type: String, trim: true, default: "" },
           transport: { type: String, trim: true, default: "" },
           outboundDialFormat: {

@@ -19,6 +19,7 @@ import {
   type VoiceAgentDocument,
 } from "../models/VoiceAgent.js";
 import {
+  configureVobizLiveKitOutbound,
   createInboundRoute,
   finalizeInboundRoute,
   getAgentDispatchHealth,
@@ -42,7 +43,6 @@ import {
 } from "../services/integrationService.js";
 import {
   configureVobizLiveKitInbound,
-  ensureVobizOutboundTrunk,
   findVobizOwnedNumber,
   findVobizOwnedNumberWithAccount,
   listVobizInventory,
@@ -63,6 +63,7 @@ import {
 } from "../services/telephonyProviderService.js";
 import { HttpError } from "../utils/httpError.js";
 import { normalizeE164 } from "../utils/phoneNumber.js";
+import { decryptSecret, encryptSecret } from "../utils/secretCrypto.js";
 import { assertCallCapacity } from "../services/billingService.js";
 import { CallDetailRecordModel } from "../models/CallDetailRecord.js";
 import { recordAuditLog } from "../services/auditLogService.js";
@@ -284,13 +285,14 @@ function phoneDirection(value: unknown): "Inbound" | "Outbound" | "Both" {
   return value === "Inbound" || value === "Outbound" || value === "Both" ? value : "Both";
 }
 
-function telephonyProvider(value: unknown): "Twilio" | "Exotel" | "Vobiz" | "Plivo" {
+function telephonyProvider(value: unknown): "Twilio" | "Exotel" | "Vobiz" | "Plivo" | "SIP" {
   const provider = cleanText(value, "Vobiz").toLowerCase();
   if (provider === "twilio") return "Twilio";
   if (provider === "exotel") return "Exotel";
   if (provider === "vobiz") return "Vobiz";
   if (provider === "plivo" || provider === "plivio") return "Plivo";
-  throw new HttpError(400, "Choose Twilio, Exotel, Plivo, or Vobiz as the telephony provider.");
+  if (provider === "sip" || provider === "custom sip" || provider === "custom_sip" || provider === "byoc") return "SIP";
+  throw new HttpError(400, "Choose Twilio, Exotel, Plivo, Vobiz, or Custom SIP as the telephony provider.");
 }
 
 async function runMongoTransaction<T>(work: (session: ClientSession) => Promise<T>) {
@@ -1556,21 +1558,7 @@ export async function createOutboundCall(request: AuthenticatedRequest, response
     ) {
       throw new HttpError(409, "The selected outbound number changed. Refresh phone numbers before calling.");
     }
-    let outboundTrunkId = lockedNumber.outboundTrunkId;
-    if (lockedNumber.provider === "Vobiz") {
-      // Refresh the provider's current SIP domain and credentials before
-      // dialing. Saved trunk IDs can outlive a provider endpoint/IP change.
-      const credentials = await getVobizCredentials(userId);
-      outboundTrunkId = await configureVobizLiveKitOutbound(credentials, lockedNumber.number);
-      if (!outboundTrunkId) {
-        throw new HttpError(503, "Could not synchronize the Vobiz outbound SIP trunk. Check the Vobiz outbound trunk and try again.");
-      }
-      await callAdmission.assertHeld();
-      if (lockedNumber.outboundTrunkId !== outboundTrunkId) {
-        lockedNumber.outboundTrunkId = outboundTrunkId;
-        await lockedNumber.save();
-      }
-    }
+    const outboundTrunkId = lockedNumber.outboundTrunkId;
     response
       .status(202)
       .json(await startOutboundCall(agent, userId, destination, lockedNumber.number, {
@@ -1754,18 +1742,16 @@ export async function createPhoneNumber(request: AuthenticatedRequest, response:
       if (phoneDirection(request.body.direction) !== "Inbound") {
         if (env.twilioSipOutboundTrunkId) {
           outboundTrunkId = env.twilioSipOutboundTrunkId;
-        } else if (env.twilioSipTerminationUri) {
+        } else if (env.twilioSipTerminationUri || cleanText(request.body.terminationUri)) {
+          const terminationUri = cleanText(request.body.terminationUri) || env.twilioSipTerminationUri;
+          const authUsername = cleanText(request.body.authUsername) || env.twilioSipAuthUsername;
+          const authPassword = cleanText(request.body.authPassword) || env.twilioSipAuthPassword;
           try {
             outboundTrunkId = await ensureLiveKitOutboundTrunk(
               `Twilio Outbound (${twilioCredentials.accountSid.slice(0, 8)})`,
-              env.twilioSipTerminationUri,
+              terminationUri,
               number,
-              env.twilioSipAuthUsername
-                ? {
-                    authUsername: env.twilioSipAuthUsername,
-                    authPassword: env.twilioSipAuthPassword,
-                  }
-                : undefined,
+              authUsername ? { authUsername, authPassword } : undefined,
             );
           } catch (trunkError) {
             console.warn(
@@ -1857,6 +1843,38 @@ export async function createPhoneNumber(request: AuthenticatedRequest, response:
       providerNumberId = verified.id;
       providerLabel = verified.label;
       region = verified.region;
+    } else if (provider === "SIP") {
+      const terminationUri = cleanText(request.body.terminationUri).replace(/^sip:/i, "").trim();
+      const authUsername = cleanText(request.body.authUsername);
+      const authPassword = cleanText(request.body.authPassword);
+      const transportParam = cleanText(request.body.transport, "auto").toLowerCase();
+      const transport = parseSipTransport(transportParam);
+      const direction = phoneDirection(request.body.direction);
+
+      if (direction !== "Inbound") {
+        if (!terminationUri) {
+          throw new HttpError(400, "Enter the SIP termination URI or hostname for outbound calling.");
+        }
+        try {
+          outboundTrunkId = await ensureLiveKitOutboundTrunk(
+            `Custom SIP (${number})`,
+            terminationUri,
+            number,
+            authUsername ? { authUsername, authPassword } : undefined,
+            transport,
+          );
+        } catch (trunkError) {
+          console.error("[Custom SIP] LiveKit outbound trunk failed:", trunkError);
+          throw new HttpError(
+            400,
+            `Failed to configure outbound SIP trunk: ${trunkError instanceof Error ? trunkError.message : String(trunkError)}`,
+          );
+        }
+      }
+
+      providerNumberId = `sip_${number.replace(/\D/g, "")}`;
+      providerLabel = cleanText(request.body.label, `Custom SIP (${number})`);
+      region = "Custom SIP";
     } else {
       const authId = cleanText(request.body.authId);
       const authToken = cleanText(request.body.authToken);
@@ -1873,9 +1891,16 @@ export async function createPhoneNumber(request: AuthenticatedRequest, response:
       providerLabel = `${verified.region || verified.country} Vobiz number`;
       region = [verified.region, verified.country].filter(Boolean).join(", ") || "Vobiz";
       if (phoneDirection(request.body.direction) !== "Inbound") {
-        outboundTrunkId = await configureVobizLiveKitOutbound({ authId, authToken }, number);
+        outboundTrunkId = await configureVobizLiveKitOutbound({ authId, authToken }, number, userId);
       }
     }
+
+    const sipTerminationUri = cleanText(request.body.terminationUri).replace(/^sip:/i, "").trim();
+    const sipAuthUsername = cleanText(request.body.authUsername);
+    const sipAuthPassword = cleanText(request.body.authPassword);
+    const sipHost = (inferredLiveKitSipUri() || env.livekitSipUri || "sip.vozon.ai:5060")
+      .replace(/^sip:/i, "")
+      .trim() || "sip.vozon.ai:5060";
 
     await reservation.assertHeld();
     const phone = await PhoneNumberModel.create({
@@ -1889,6 +1914,17 @@ export async function createPhoneNumber(request: AuthenticatedRequest, response:
       provider,
       providerNumberId,
       outboundTrunkId,
+      ...(provider === "SIP"
+        ? {
+            sipConfig: {
+              terminationUri: sipTerminationUri,
+              authUsername: sipAuthUsername,
+              authPasswordEncrypted: sipAuthPassword ? encryptSecret(sipAuthPassword) : "",
+              inboundSipUri: `sip:${number}@${sipHost}`,
+              transport: cleanText(request.body.transport, "auto").toLowerCase(),
+            },
+          }
+        : {}),
       status: "Needs setup",
     }).catch((error: unknown) => rethrowPhoneNumberWriteError(error, userId, number));
     await reservation.finalize(phone.id);
@@ -2025,8 +2061,10 @@ export async function assignPhoneNumberAgent(request: AuthenticatedRequest, resp
             inboundTrunkId = route.inboundTrunkId;
             routeChange = route.routeChange;
           }
-          if (assignmentDirection !== "Inbound" && (!outboundTrunkId || outboundTrunkId === env.livekitSipOutboundTrunkId)) {
-            const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, phone.number);
+          if (assignmentDirection !== "Inbound") {
+            const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, phone.number, userId, {
+              preferredTrunkId: outboundTrunkId,
+            });
             outboundTrunkId = dedicatedTrunkId || outboundTrunkId || env.livekitSipOutboundTrunkId;
           }
         } else if (assignmentDirection !== "Outbound") {
@@ -2090,6 +2128,9 @@ export async function assignPhoneNumberAgent(request: AuthenticatedRequest, resp
               );
             }
           }
+        }
+        if (phone.provider === "SIP" && assignmentDirection !== "Inbound" && (!outboundTrunkId || outboundTrunkId === env.livekitSipOutboundTrunkId)) {
+          outboundTrunkId = await ensureCustomSipOutboundTrunkForPhone(phone.id, userId, phone.number, outboundTrunkId);
         }
         routeReady = assignmentDirection === "Outbound" || Boolean(dispatchRuleId);
       } catch (error) {
@@ -2355,6 +2396,8 @@ async function saveVobizRoute(input: {
       const dedicatedOutbound = await configureVobizLiveKitOutbound(
         input.credentials,
         input.number.e164,
+        input.userId,
+        { preferredTrunkId: outboundTrunkId },
       );
       outboundTrunkId = dedicatedOutbound || outboundTrunkId || env.livekitSipOutboundTrunkId;
     }
@@ -2423,26 +2466,57 @@ async function saveVobizRoute(input: {
   }
 }
 
-async function configureVobizLiveKitOutbound(
-  credentials: VobizCredentials,
+function parseSipTransport(value: unknown): SIPTransport {
+  const normalized = cleanText(value, "auto").toLowerCase();
+  if (normalized === "udp") return SIPTransport.SIP_TRANSPORT_UDP;
+  if (normalized === "tcp") return SIPTransport.SIP_TRANSPORT_TCP;
+  if (normalized === "tls") return SIPTransport.SIP_TRANSPORT_TLS;
+  return SIPTransport.SIP_TRANSPORT_AUTO;
+}
+
+async function ensureCustomSipOutboundTrunkForPhone(
+  phoneId: string,
+  ownerId: string,
   phoneNumber: string,
+  currentOutboundTrunkId = "",
 ): Promise<string> {
+  const doc = await PhoneNumberModel.findOne({ _id: phoneId, ownerId })
+    .select("+sipConfig.authPasswordEncrypted sipConfig")
+    .lean();
+  const sipConfig = doc?.sipConfig as {
+    terminationUri?: string;
+    authUsername?: string;
+    authPasswordEncrypted?: string;
+    transport?: string;
+  } | undefined;
+  const terminationUri = cleanText(sipConfig?.terminationUri);
+  if (!terminationUri) return currentOutboundTrunkId;
+  const authUsername = cleanText(sipConfig?.authUsername);
+  let authPassword = "";
+  if (sipConfig?.authPasswordEncrypted) {
+    try {
+      authPassword = decryptSecret(sipConfig.authPasswordEncrypted);
+    } catch {
+      authPassword = "";
+    }
+  }
   try {
-    const vobizTrunk = await ensureVobizOutboundTrunk(credentials);
-    if (!vobizTrunk.trunk_domain) return "";
     return await ensureLiveKitOutboundTrunk(
-      `Vozon Outbound (${credentials.authId})`,
-      vobizTrunk.trunk_domain,
+      `Custom SIP (${phoneNumber})`,
+      terminationUri,
       phoneNumber,
+      authUsername ? { authUsername, authPassword } : undefined,
+      parseSipTransport(sipConfig?.transport),
       {
-        authUsername: credentials.authId,
-        authPassword: credentials.authToken,
+        preferredTrunkId: currentOutboundTrunkId,
+        preserveExistingAuth: !authPassword,
       },
-      SIPTransport.SIP_TRANSPORT_UDP,
     );
-  } catch (error) {
-    console.error("Failed to configure dedicated Vobiz outbound trunk in LiveKit:", error);
-    return "";
+  } catch (trunkError) {
+    console.warn(
+      `[Custom SIP] LiveKit outbound trunk configuration skipped for ${phoneNumber}: ${trunkError instanceof Error ? trunkError.message : String(trunkError)}`,
+    );
+    return currentOutboundTrunkId;
   }
 }
 
@@ -2549,10 +2623,15 @@ export async function activateInboundPhoneNumber(request: AuthenticatedRequest, 
     }
 
     let outboundTrunkId = existing.direction === "Inbound" ? "" : existing.outboundTrunkId;
-    if (existing.provider === "Vobiz" && nextDirection !== "Inbound" && (!outboundTrunkId || outboundTrunkId === env.livekitSipOutboundTrunkId)) {
+    if (existing.provider === "Vobiz" && nextDirection !== "Inbound") {
       const credentials = await getVobizCredentials(userId);
-      const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, existing.number);
+      const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, existing.number, userId, {
+        preferredTrunkId: outboundTrunkId,
+      });
       outboundTrunkId = dedicatedTrunkId || outboundTrunkId || env.livekitSipOutboundTrunkId;
+    }
+    if (existing.provider === "SIP" && nextDirection !== "Inbound" && (!outboundTrunkId || outboundTrunkId === env.livekitSipOutboundTrunkId)) {
+      outboundTrunkId = await ensureCustomSipOutboundTrunkForPhone(existing.id, userId, existing.number, outboundTrunkId);
     }
     if (existing.provider === "Twilio" && nextDirection !== "Inbound" && (!outboundTrunkId || outboundTrunkId === env.livekitSipOutboundTrunkId)) {
       if (env.twilioSipOutboundTrunkId) {
@@ -2866,10 +2945,10 @@ export async function syncPhoneNumbers(request: AuthenticatedRequest, response: 
       if (route.direction === "Outbound") {
         if (route.status === "Ready") {
           let outboundTrunkId = route.outboundTrunkId;
-          if (!outboundTrunkId || outboundTrunkId === env.livekitSipOutboundTrunkId) {
-            const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, route.number);
-            outboundTrunkId = dedicatedTrunkId || outboundTrunkId || env.livekitSipOutboundTrunkId;
-          }
+          const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, route.number, userId, {
+            preferredTrunkId: outboundTrunkId,
+          });
+          outboundTrunkId = dedicatedTrunkId || outboundTrunkId || env.livekitSipOutboundTrunkId;
           if (outboundTrunkId !== route.outboundTrunkId) {
             await phoneMutation.updateLocked({
               $set: { outboundTrunkId },
@@ -2906,8 +2985,10 @@ export async function syncPhoneNumbers(request: AuthenticatedRequest, response: 
         );
         routeChange = inboundRoute.routeChange;
         let outboundTrunkId = route.direction === "Inbound" ? "" : route.outboundTrunkId;
-        if (route.direction !== "Inbound" && (!outboundTrunkId || outboundTrunkId === env.livekitSipOutboundTrunkId)) {
-          const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, route.number);
+        if (route.direction !== "Inbound") {
+          const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, route.number, userId, {
+            preferredTrunkId: outboundTrunkId,
+          });
           outboundTrunkId = dedicatedTrunkId || outboundTrunkId || env.livekitSipOutboundTrunkId;
         }
         await phoneMutation.updateLocked({

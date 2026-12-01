@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+
 import { env } from "../config/env.js";
 import { HttpError } from "../utils/httpError.js";
 
@@ -23,6 +25,9 @@ export type VobizNumber = {
 export type VobizCredentials = {
   authId: string;
   authToken: string;
+  sipUsername?: string;
+  sipPassword?: string;
+  sipCredentialId?: string;
 };
 
 type VobizListResponse = {
@@ -38,7 +43,7 @@ type VobizPurchaseResponse = {
   items?: VobizNumber[];
 };
 
-type VobizTrunk = {
+export type VobizTrunk = {
   trunk_id: string;
   account_id: string;
   name: string;
@@ -48,8 +53,17 @@ type VobizTrunk = {
   concurrent_calls_limit: number;
   cps_limit: number;
   primary_uri_uuid?: string;
+  credential_uuid?: string | null;
   inbound_destination?: string;
   updated_at?: string;
+};
+
+export type VobizSipCredential = {
+  id: string;
+  account_id?: string;
+  username: string;
+  realm?: string;
+  enabled?: boolean;
 };
 
 type VobizTrunkListResponse = {
@@ -613,4 +627,168 @@ export async function ensureVobizOutboundTrunk(
     }),
   });
 }
+
+function normalizeVobizCredentialList(body: {
+  objects?: VobizSipCredential[];
+  items?: VobizSipCredential[];
+  data?: VobizSipCredential[];
+}): VobizSipCredential[] {
+  if (Array.isArray(body.objects)) return body.objects;
+  if (Array.isArray(body.items)) return body.items;
+  if (Array.isArray(body.data)) return body.data;
+  return [];
+}
+
+function unwrapVobizCredential(body: {
+  id?: string;
+  username?: string;
+  enabled?: boolean;
+  credential?: VobizSipCredential;
+  data?: VobizSipCredential;
+}): VobizSipCredential | null {
+  if (body.id || body.username) {
+    return {
+      id: body.id ?? "",
+      username: body.username ?? "",
+      enabled: body.enabled,
+    };
+  }
+  return body.credential ?? body.data ?? null;
+}
+
+export async function listVobizSipCredentials(
+  credentials: VobizCredentials,
+): Promise<VobizSipCredential[]> {
+  const response = await vobizRequest<{
+    objects?: VobizSipCredential[];
+    items?: VobizSipCredential[];
+    data?: VobizSipCredential[];
+  }>(credentials, "/credentials?limit=100&offset=0");
+  return normalizeVobizCredentialList(response);
+}
+
+function generatedVobizSipUsername(authId: string) {
+  const slug = authId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 14) || "account";
+  return `vozon_${slug}_${randomBytes(3).toString("hex")}`;
+}
+
+function generatedVobizSipPassword() {
+  return `Vz!${randomBytes(6).toString("hex")}9@`;
+}
+
+export async function attachVobizCredentialToTrunk(
+  credentials: VobizCredentials,
+  trunk: VobizTrunk,
+  credentialId: string,
+) {
+  if (!credentialId || trunk.credential_uuid === credentialId) return;
+  try {
+    await vobizRequest<VobizTrunk>(
+      credentials,
+      `/trunks/${encodeURIComponent(trunk.trunk_id)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ credential_uuid: credentialId }),
+      },
+    );
+  } catch (error) {
+    // Some Vobiz accounts treat credentials as account-scoped and reject
+    // trunk-level credential_uuid updates; log and allow digest auth to proceed.
+    console.warn(JSON.stringify({
+      event: "vobiz-trunk-credential-link-skipped",
+      trunkId: trunk.trunk_id,
+      credentialId,
+      error: error instanceof Error ? error.message : String(error),
+    }));
+  }
+}
+
+/**
+ * Ensures a dedicated Vobiz SIP digest credential exists (and is enabled/linked)
+ * for outbound trunk authentication. Vobiz API Auth ID / Auth Token are REST
+ * credentials and cannot authenticate outbound SIP INVITEs.
+ */
+export async function ensureVobizOutboundSipCredential(
+  credentials: VobizCredentials,
+  trunk: VobizTrunk,
+  options: { forceCreate?: boolean } = {},
+): Promise<{
+  sipUsername: string;
+  sipPassword: string;
+  sipCredentialId: string;
+  created: boolean;
+}> {
+  if (credentials.sipUsername && credentials.sipPassword && !options.forceCreate) {
+    let existingList: VobizSipCredential[] | null = null;
+    try {
+      existingList = await listVobizSipCredentials(credentials);
+    } catch {
+      existingList = null;
+    }
+
+    if (existingList) {
+      const matched = existingList.find(
+        (item) =>
+          item.username === credentials.sipUsername
+          || (credentials.sipCredentialId && item.id === credentials.sipCredentialId),
+      );
+      if (matched) {
+        if (matched.enabled === false && matched.id) {
+          await vobizRequest<Record<string, unknown>>(
+            credentials,
+            `/credentials/${encodeURIComponent(matched.id)}`,
+            {
+              method: "PUT",
+              body: JSON.stringify({ enabled: true }),
+            },
+          ).catch(() => undefined);
+        }
+        await attachVobizCredentialToTrunk(credentials, trunk, matched.id);
+        return {
+          sipUsername: matched.username || credentials.sipUsername,
+          sipPassword: credentials.sipPassword,
+          sipCredentialId: matched.id || credentials.sipCredentialId || "",
+          created: false,
+        };
+      }
+    } else {
+      await attachVobizCredentialToTrunk(credentials, trunk, credentials.sipCredentialId || "");
+      return {
+        sipUsername: credentials.sipUsername,
+        sipPassword: credentials.sipPassword,
+        sipCredentialId: credentials.sipCredentialId || "",
+        created: false,
+      };
+    }
+  }
+
+  const username = generatedVobizSipUsername(credentials.authId);
+  const password = generatedVobizSipPassword();
+  const createdBody = await vobizRequest<{
+    id?: string;
+    username?: string;
+    enabled?: boolean;
+    credential?: VobizSipCredential;
+    data?: VobizSipCredential;
+  }>(credentials, "/credentials", {
+    method: "POST",
+    body: JSON.stringify({
+      username,
+      password,
+      enabled: true,
+    }),
+  });
+  const created = unwrapVobizCredential(createdBody);
+  const sipCredentialId = created?.id ?? "";
+  const sipUsername = created?.username || username;
+  await attachVobizCredentialToTrunk(credentials, trunk, sipCredentialId);
+
+  return {
+    sipUsername,
+    sipPassword: password,
+    sipCredentialId,
+    created: true,
+  };
+}
+
 

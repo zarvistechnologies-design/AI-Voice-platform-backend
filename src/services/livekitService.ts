@@ -13,6 +13,7 @@ import {
     SIPHeaderOptions,
     SIPTransport,
 } from "@livekit/protocol";
+export { SIPTransport } from "@livekit/protocol";
 import {
     AccessToken,
     AgentDispatchClient,
@@ -70,6 +71,12 @@ import type { PhoneNumberCallAdmissionLease } from "./phoneNumberCallAdmissionSe
 import {
   closeAndVerifyLiveKitRoom,
 } from "./outboundSetupRecoveryService.js";
+import { getVobizCredentials, saveVobizSipCredentials } from "./integrationService.js";
+import {
+  ensureVobizOutboundSipCredential,
+  ensureVobizOutboundTrunk,
+  type VobizCredentials,
+} from "./vobizService.js";
 
 const openCallStatuses = ["initiated", "ringing", "active"];
 const staleEmptyRoomMs = 90_000;
@@ -799,7 +806,200 @@ export function outboundTrunkIdForProvider(provider: string, storedTrunkId = "")
   return storedTrunkId || env.livekitSipOutboundTrunkId;
 }
 
-async function ensureOutboundCallerId(
+export function isMaxSipAuthRetryError(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /max auth retry attempts reached for sip invite/i.test(message);
+}
+
+export function isVobizApiKeyUsername(username: string, authId = "") {
+  const trimmed = username.trim();
+  if (!trimmed) return false;
+  if (authId && trimmed === authId.trim()) return true;
+  return /^(MA|SA)_[A-Za-z0-9]+$/i.test(trimmed);
+}
+
+export type OutboundTrunkCandidate = {
+  sipTrunkId: string;
+  address: string;
+  authUsername?: string;
+};
+
+export type EnsureLiveKitOutboundTrunkOptions = {
+  preferredTrunkId?: string;
+  preserveExistingAuth?: boolean;
+  allowReplaceApiKeyAuthOnPreferred?: boolean;
+};
+
+export function selectMatchingOutboundTrunk<T extends OutboundTrunkCandidate>(
+  trunks: T[],
+  address: string,
+  authUsername = "",
+  options: EnsureLiveKitOutboundTrunkOptions = {},
+): T | undefined {
+  const normalizedAddress = address.trim().toLowerCase();
+  const normalizedAuthUsername = authUsername.trim();
+  const preferredTrunkId = options.preferredTrunkId?.trim() ?? "";
+
+  if (preferredTrunkId) {
+    const preferred = trunks.find((t) => t.sipTrunkId === preferredTrunkId);
+    if (preferred && preferred.address.trim().toLowerCase() === normalizedAddress) {
+      const trunkUser = (preferred.authUsername ?? "").trim();
+      if (
+        options.preserveExistingAuth
+        || (normalizedAuthUsername ? trunkUser === normalizedAuthUsername : trunkUser === "")
+        || (
+          options.allowReplaceApiKeyAuthOnPreferred
+          && Boolean(normalizedAuthUsername)
+          && (trunkUser === "" || isVobizApiKeyUsername(trunkUser))
+        )
+      ) {
+        return preferred;
+      }
+    }
+  }
+
+  return trunks.find((t) => {
+    if (t.address.trim().toLowerCase() !== normalizedAddress) return false;
+    const trunkUser = (t.authUsername ?? "").trim();
+    if (normalizedAuthUsername) {
+      return trunkUser === normalizedAuthUsername;
+    }
+    return trunkUser === "";
+  });
+}
+
+async function resolveVobizOutboundTrunkForCall(
+  sip: SipClient,
+  ownerId: string,
+  fromNumber: string,
+  currentTrunkId: string,
+  phoneNumberId: string,
+): Promise<string> {
+  const currentTrunk = currentTrunkId
+    ? (await sip.listSipOutboundTrunk({ trunkIds: [currentTrunkId] }).catch(() => []))[0]
+    : undefined;
+
+  const trunkUser = (currentTrunk?.authUsername ?? "").trim();
+  const needsRepair = !currentTrunk
+    || currentTrunkId === env.livekitSipOutboundTrunkId
+    || isVobizApiKeyUsername(trunkUser);
+
+  if (!needsRepair) {
+    return currentTrunkId;
+  }
+
+  let credentials: VobizCredentials;
+  try {
+    credentials = await getVobizCredentials(ownerId);
+  } catch (error) {
+    if (currentTrunk && !isVobizApiKeyUsername(trunkUser)) {
+      return currentTrunkId;
+    }
+    throw error;
+  }
+
+  const repairedTrunkId = await configureVobizLiveKitOutbound(credentials, fromNumber, ownerId, {
+    preferredTrunkId: currentTrunkId,
+  });
+  if (!repairedTrunkId) {
+    if (currentTrunk && !isVobizApiKeyUsername(trunkUser, credentials.authId)) {
+      return currentTrunkId;
+    }
+    throw new HttpError(
+      503,
+      "Could not synchronize the Vobiz outbound SIP trunk credentials. Check your Vobiz integration and try again.",
+    );
+  }
+
+  if (repairedTrunkId !== currentTrunkId) {
+    await PhoneNumberModel.updateOne(
+      { _id: phoneNumberId, ownerId, lifecycle: { $ne: "deleting" } },
+      { $set: { outboundTrunkId: repairedTrunkId } },
+    ).catch((err) => {
+      console.warn(JSON.stringify({
+        event: "vobiz-outbound-trunk-persist-failed",
+        phoneNumberId,
+        repairedTrunkId,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    });
+  }
+
+  return repairedTrunkId;
+}
+
+async function repairVobizOutboundTrunkAfterAuthFailure(
+  sip: SipClient,
+  ownerId: string,
+  fromNumber: string,
+  currentTrunkId: string,
+  phoneNumberId: string,
+): Promise<string> {
+  const credentials = await getVobizCredentials(ownerId);
+  const repairedTrunkId = await configureVobizLiveKitOutbound(credentials, fromNumber, ownerId, {
+    preferredTrunkId: currentTrunkId,
+    forceRefreshSipCredentials: true,
+  });
+  if (!repairedTrunkId) return "";
+
+  await ensureOutboundCallerId(sip, fromNumber, repairedTrunkId, "Vobiz");
+  if (repairedTrunkId !== currentTrunkId) {
+    await PhoneNumberModel.updateOne(
+      { _id: phoneNumberId, ownerId, lifecycle: { $ne: "deleting" } },
+      { $set: { outboundTrunkId: repairedTrunkId } },
+    ).catch(() => undefined);
+  }
+  console.log(JSON.stringify({
+    event: "outbound-vobiz-sip-auth-repaired",
+    phoneNumberId,
+    previousTrunkId: currentTrunkId,
+    repairedTrunkId,
+  }));
+  return repairedTrunkId;
+}
+
+export async function configureVobizLiveKitOutbound(
+  credentials: VobizCredentials,
+  phoneNumber: string,
+  ownerId = "",
+  options: {
+    preferredTrunkId?: string;
+    forceRefreshSipCredentials?: boolean;
+  } = {},
+): Promise<string> {
+  try {
+    const vobizTrunk = await ensureVobizOutboundTrunk(credentials);
+    if (!vobizTrunk.trunk_domain) return "";
+    const sipCreds = await ensureVobizOutboundSipCredential(credentials, vobizTrunk, {
+      forceCreate: options.forceRefreshSipCredentials,
+    });
+    if (ownerId && (sipCreds.created || !credentials.sipUsername)) {
+      await saveVobizSipCredentials(ownerId, credentials.authId, sipCreds);
+    }
+    const safePreferredId = options.preferredTrunkId && options.preferredTrunkId !== env.livekitSipOutboundTrunkId
+      ? options.preferredTrunkId
+      : "";
+    return await ensureLiveKitOutboundTrunk(
+      `Vozon Outbound (${credentials.authId})`,
+      vobizTrunk.trunk_domain,
+      phoneNumber,
+      {
+        authUsername: sipCreds.sipUsername,
+        authPassword: sipCreds.sipPassword,
+      },
+      SIPTransport.SIP_TRANSPORT_UDP,
+      {
+        preferredTrunkId: safePreferredId,
+        allowReplaceApiKeyAuthOnPreferred: true,
+      },
+    );
+  } catch (error) {
+    console.error("Failed to configure dedicated Vobiz outbound trunk in LiveKit:", error);
+    return "";
+  }
+}
+
+export async function ensureOutboundCallerId(
   sip: SipClient,
   fromNumber: string,
   outboundTrunkId: string,
@@ -1365,7 +1565,17 @@ export async function startOutboundCall(
     const sip = new SipClient(apiUrl(), env.livekitApiKey, env.livekitApiSecret);
     const dispatch = new AgentDispatchClient(apiUrl(), env.livekitApiKey, env.livekitApiSecret);
     const startedAt = Date.now();
-    await ensureOutboundCallerId(sip, fromNumber, outboundTrunkId, telephonyProvider);
+    let activeOutboundTrunkId = outboundTrunkId;
+    if (telephonyProvider.trim().toLowerCase() === "vobiz") {
+      activeOutboundTrunkId = await resolveVobizOutboundTrunkForCall(
+        sip,
+        ownerId,
+        fromNumber,
+        activeOutboundTrunkId,
+        options.phoneNumberId,
+      );
+    }
+    await ensureOutboundCallerId(sip, fromNumber, activeOutboundTrunkId, telephonyProvider);
 
     await fenceSetupStage("room_creating");
     roomCreationAttempted = true;
@@ -1393,23 +1603,47 @@ export async function startOutboundCall(
       outboundDialFormat: admittedPhone.sipConfig?.outboundDialFormat,
       outboundCountryCode: admittedPhone.sipConfig?.outboundCountryCode,
     });
-    const participant = await sip.createSipParticipant(
-      outboundTrunkId,
-      sipDialDestination,
-      name,
-      {
-        fromNumber,
-        participantIdentity,
-        participantName: destination,
-        participantMetadata: metadata,
-        waitUntilAnswered: true,
-        playDialtone: false,
-        krispEnabled: true,
-        ringingTimeout: 30,
-        maxCallDuration: agent.behavior?.maxCallDurationSeconds ?? 1200,
-        dtmf: agent.behavior?.dtmfDial ? agent.behavior?.dtmfSequence : undefined,
-      },
-    );
+    const dialSipParticipant = (trunkId: string) =>
+      sip.createSipParticipant(
+        trunkId,
+        sipDialDestination,
+        name,
+        {
+          fromNumber,
+          participantIdentity,
+          participantName: destination,
+          participantMetadata: metadata,
+          waitUntilAnswered: true,
+          playDialtone: false,
+          krispEnabled: true,
+          ringingTimeout: 30,
+          maxCallDuration: agent.behavior?.maxCallDurationSeconds ?? 1200,
+          dtmf: agent.behavior?.dtmfDial ? agent.behavior?.dtmfSequence : undefined,
+        },
+      );
+    let participant: Awaited<ReturnType<typeof sip.createSipParticipant>>;
+    try {
+      participant = await dialSipParticipant(activeOutboundTrunkId);
+    } catch (dialError) {
+      if (
+        isMaxSipAuthRetryError(dialError)
+        && telephonyProvider.trim().toLowerCase() === "vobiz"
+      ) {
+        const repairedTrunkId = await repairVobizOutboundTrunkAfterAuthFailure(
+          sip,
+          ownerId,
+          fromNumber,
+          activeOutboundTrunkId,
+          options.phoneNumberId,
+        );
+        if (!repairedTrunkId) throw dialError;
+        activeOutboundTrunkId = repairedTrunkId;
+        await options.callAdmission.assertHeld();
+        participant = await dialSipParticipant(activeOutboundTrunkId);
+      } else {
+        throw dialError;
+      }
+    }
     console.log(JSON.stringify({ event: "outbound-sip-participant-created", callId: call.id, room: name, elapsedMs: Date.now() - startedAt }));
 
     // waitUntilAnswered succeeds only after SIP answer confirmation. Joining
@@ -1469,8 +1703,23 @@ export async function startOutboundCall(
       });
       setupGuardResolved = Boolean(roomCleanupVerified && setupUpdate?.matchedCount === 1);
     }
+    const dialMessage = error instanceof Error ? error.message : String(error);
+    const sipAuthFailed = dialAttempted && isMaxSipAuthRetryError(error);
+    const geoRejected = dialAttempted
+      && /(?:\b403\b|forbidden|geo(?:graphic)?\s*permissions?|international.*(?:disabled|not enabled|not permitted)|destination.*(?:blocked|not allowed|not permitted|unsupported)|country.*(?:blocked|not allowed|not permitted|unsupported))/i.test(dialMessage);
+    const exposedError = sipAuthFailed
+      ? new HttpError(
+          502,
+          `The ${telephonyProvider || "SIP"} trunk rejected outbound call authentication (max auth retry attempts reached for SIP invite). Verify the trunk's SIP auth username, password, or IP whitelist and try again.`,
+        )
+      : geoRejected
+        ? new HttpError(
+            502,
+            `The ${telephonyProvider || "telephony"} provider rejected this destination. Enable international or geographic calling for the destination country in the provider account, then retry.`,
+          )
+        : error;
     if (roomCleanupVerified && setupGuardResolved) {
-      await failCall(name, error).catch((recordError) => {
+      await failCall(name, exposedError).catch((recordError) => {
         console.error(JSON.stringify({
           event: "outbound-call-failure-record-update-failed",
           room: name,
@@ -1492,17 +1741,7 @@ export async function startOutboundCall(
           : "Outbound setup failed and its LiveKit room could not be verified closed. The phone number remains safely locked for repair.",
       );
     }
-    const dialMessage = error instanceof Error ? error.message : String(error);
-    if (
-      dialAttempted
-      && /(?:\b403\b|forbidden|geo(?:graphic)?\s*permissions?|international.*(?:disabled|not enabled|not permitted)|destination.*(?:blocked|not allowed|not permitted|unsupported)|country.*(?:blocked|not allowed|not permitted|unsupported))/i.test(dialMessage)
-    ) {
-      throw new HttpError(
-        502,
-        `The ${telephonyProvider || "telephony"} provider rejected this destination. Enable international or geographic calling for the destination country in the provider account, then retry.`,
-      );
-    }
-    throw error;
+    throw exposedError;
   }
 }
 
@@ -2149,40 +2388,48 @@ export async function ensureLiveKitOutboundTrunk(
   phoneNumber: string,
   auth?: { authUsername: string; authPassword?: string },
   transport: SIPTransport = SIPTransport.SIP_TRANSPORT_AUTO,
+  options: EnsureLiveKitOutboundTrunkOptions = {},
 ): Promise<string> {
   requireLiveKit();
   const sip = new SipClient(apiUrl(), env.livekitApiKey, env.livekitApiSecret);
   const trunks = await sip.listSipOutboundTrunk();
-  const normalizedAddress = address.trim().toLowerCase();
-  let lkTrunk = trunks.find((t) => t.address.trim().toLowerCase() === normalizedAddress);
+  const authUsername = auth?.authUsername?.trim() ?? "";
+  const lkTrunk = selectMatchingOutboundTrunk(trunks, address, authUsername, options);
 
   if (!lkTrunk) {
-    lkTrunk = await sip.createSipOutboundTrunk(
+    const created = await sip.createSipOutboundTrunk(
       name,
-      address,
+      address.trim(),
       phoneNumber ? [phoneNumber] : ["*"],
       {
         transport,
-        authUsername: auth?.authUsername,
-        authPassword: auth?.authPassword,
+        authUsername: authUsername || undefined,
+        authPassword: auth?.authPassword || undefined,
       },
     );
-  } else {
-    const updates: Record<string, unknown> = {};
-    if (lkTrunk.transport !== transport) updates.transport = transport;
-    if (auth?.authUsername && lkTrunk.authUsername !== auth.authUsername) updates.authUsername = auth.authUsername;
-    if (auth?.authPassword) updates.authPassword = auth.authPassword;
-    if (phoneNumber && !lkTrunk.numbers.includes(phoneNumber) && !lkTrunk.numbers.includes("*")) {
-      updates.numbers = new ListUpdate({ add: [phoneNumber] });
+    return created.sipTrunkId;
+  }
+
+  const updates: Record<string, unknown> = {};
+  if (lkTrunk.transport !== transport) updates.transport = transport;
+  if (!options.preserveExistingAuth) {
+    if (authUsername && (lkTrunk.authUsername ?? "").trim() !== authUsername) {
+      updates.authUsername = authUsername;
     }
-    if (Object.keys(updates).length > 0) {
-      // LiveKit's protocol supports updating transport, though this SDK
-      // version's TypeScript update interface does not expose that field yet.
-      await sip.updateSipOutboundTrunkFields(
-        lkTrunk.sipTrunkId,
-        updates as Parameters<typeof sip.updateSipOutboundTrunkFields>[1],
-      );
+    if (auth?.authPassword) {
+      updates.authPassword = auth.authPassword;
     }
+  }
+  if (phoneNumber && !lkTrunk.numbers.includes(phoneNumber) && !lkTrunk.numbers.includes("*")) {
+    updates.numbers = new ListUpdate({ add: [phoneNumber] });
+  }
+  if (Object.keys(updates).length > 0) {
+    // LiveKit's protocol supports updating transport, though this SDK
+    // version's TypeScript update interface does not expose that field yet.
+    await sip.updateSipOutboundTrunkFields(
+      lkTrunk.sipTrunkId,
+      updates as Parameters<typeof sip.updateSipOutboundTrunkFields>[1],
+    );
   }
 
   return lkTrunk.sipTrunkId;
