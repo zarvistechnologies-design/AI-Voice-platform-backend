@@ -71,3 +71,16 @@ export function formatSipOutboundDestination(
 
   return trimmed;
 }
+
+/**
+ * Resolves the SIP From user/number for outbound INVITE signaling. Custom SIP
+ * extension accounts (such as VoxKonnect user IDs) may require their SIP
+ * username in the From header while keeping the DID number on the CDR.
+ */
+export function resolveSipOutboundFromNumber(
+  fromNumber: string,
+  outboundFromNumber?: string | null,
+) {
+  const override = (outboundFromNumber ?? "").trim();
+  return override || fromNumber;
+}

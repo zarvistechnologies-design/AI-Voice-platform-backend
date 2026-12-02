@@ -46,6 +46,7 @@ const phoneNumberSchema = new Schema(
             default: "",
           },
           outboundCountryCode: { type: String, trim: true, default: "" },
+          outboundFromNumber: { type: String, trim: true, default: "" },
         },
         { _id: false },
       ),

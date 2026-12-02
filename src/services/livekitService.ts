@@ -30,7 +30,7 @@ import { CallDetailRecordModel } from "../models/CallDetailRecord.js";
 import { PhoneNumberModel } from "../models/PhoneNumber.js";
 import type { VoiceAgentDocument } from "../models/VoiceAgent.js";
 import { HttpError } from "../utils/httpError.js";
-import { formatSipOutboundDestination } from "../utils/phoneNumber.js";
+import { formatSipOutboundDestination, resolveSipOutboundFromNumber } from "../utils/phoneNumber.js";
 import {
     completeCall,
     createCallRecord,
@@ -1575,7 +1575,11 @@ export async function startOutboundCall(
         options.phoneNumberId,
       );
     }
-    await ensureOutboundCallerId(sip, fromNumber, activeOutboundTrunkId, telephonyProvider);
+    const sipFromNumber = resolveSipOutboundFromNumber(
+      fromNumber,
+      admittedPhone.sipConfig?.outboundFromNumber,
+    );
+    await ensureOutboundCallerId(sip, sipFromNumber, activeOutboundTrunkId, telephonyProvider);
 
     await fenceSetupStage("room_creating");
     roomCreationAttempted = true;
@@ -1609,7 +1613,7 @@ export async function startOutboundCall(
         sipDialDestination,
         name,
         {
-          fromNumber,
+          fromNumber: sipFromNumber,
           participantIdentity,
           participantName: destination,
           participantMetadata: metadata,
