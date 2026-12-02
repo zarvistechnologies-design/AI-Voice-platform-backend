@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { env } from "../src/config/env.js";
 import {
   analyzeCallLead,
   DEFAULT_LEAD_ANALYZER_PROMPT,
   localLeadAnalysis,
   normalizeLeadAnalysisPayload,
   sanitizeExtractedDetails,
+  stripJsonCodeFence,
 } from "../src/services/leadAnalyzerService.js";
 
 test("normalizeLeadAnalysisPayload normalizes temperature, score, and dynamic extractedDetails", () => {
@@ -77,4 +79,43 @@ test("analyzeCallLead uses default prompt when custom prompt is empty", async ()
   const res = await analyzeCallLead("assistant: Hi\nuser: No thanks, not interested.", "");
   assert.equal(res.temperature, "cold");
   assert.ok(DEFAULT_LEAD_ANALYZER_PROMPT.includes("Hot"));
+});
+
+test("analyzeCallLead parses gemini-2.5-flash-lite generateContent JSON response", async (t) => {
+  const previousGoogleKey = env.googleApiKey;
+  const previousModel = env.leadAnalyzerModel;
+  env.googleApiKey = "test-gemini-key";
+  env.leadAnalyzerModel = "gemini-2.5-flash-lite";
+  t.after(() => {
+    env.googleApiKey = previousGoogleKey;
+    env.leadAnalyzerModel = previousModel;
+  });
+
+  let calledUrl = "";
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    calledUrl = String(input);
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: '```json\n{"temperature":"hot","score":92,"summary":"Caller booked online demo","reason":"Confirmed 6 PM slot","extractedDetails":{"preferred_demo_time":"6 PM"}}\n```',
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  });
+
+  assert.equal(stripJsonCodeFence('```json\n{"ok":true}\n```'), '{"ok":true}');
+  const res = await analyzeCallLead("assistant: Namaste\nuser: Book demo at 6 PM");
+  assert.match(calledUrl, /gemini-2\.5-flash-lite:generateContent/);
+  assert.equal(res.temperature, "hot");
+  assert.equal(res.score, 92);
+  assert.equal(res.extractedDetails.preferred_demo_time, "6 PM");
 });

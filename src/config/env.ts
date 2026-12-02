@@ -297,6 +297,7 @@ export const env = {
     boundedNumberEnv("VOICE_KNOWLEDGE_FALLBACK_MAX_CHUNKS", 2_000, 50, 5_000),
   ),
   googleApiKey: process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "",
+  leadAnalyzerModel: process.env.LEAD_ANALYZER_MODEL?.trim() || "gemini-2.5-flash-lite",
   // Priority is a paid Gemini inference tier, so normal traffic remains the
   // default unless the deployment explicitly opts in.
   geminiVoiceServiceTier: choiceEnv(

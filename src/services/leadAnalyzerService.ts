@@ -198,6 +198,102 @@ export function localLeadAnalysis(
   };
 }
 
+export function stripJsonCodeFence(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+}
+
+export async function requestAnalysisJson(
+  systemPrompt: string,
+  userContent: string,
+): Promise<unknown | null> {
+  const configuredModel = env.leadAnalyzerModel || "gemini-2.5-flash-lite";
+  const preferGemini = configuredModel.toLowerCase().startsWith("gemini");
+
+  const tryGemini = async (model: string): Promise<unknown | null> => {
+    if (!env.googleApiKey) return null;
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(30_000),
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": env.googleApiKey,
+          },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: userContent }] }],
+            generationConfig: {
+              temperature: 0,
+              responseMimeType: "application/json",
+            },
+          }),
+        },
+      );
+      if (!response.ok) return null;
+      const data = (await response.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const rawText =
+        data.candidates?.[0]?.content?.parts
+          ?.map((part) => part.text ?? "")
+          .join("")
+          .trim() ?? "";
+      if (!rawText) return null;
+      return JSON.parse(stripJsonCodeFence(rawText)) as unknown;
+    } catch {
+      return null;
+    }
+  };
+
+  const tryOpenAi = async (model: string): Promise<unknown | null> => {
+    if (!env.openaiApiKey) return null;
+    try {
+      const response = await fetch(`${env.openaiBaseUrl}/chat/completions`, {
+        method: "POST",
+        signal: AbortSignal.timeout(30_000),
+        headers: {
+          Authorization: `Bearer ${env.openaiApiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userContent },
+          ],
+        }),
+      });
+      if (!response.ok) return null;
+      const data = (await response.json()) as {
+        choices?: { message?: { content?: string } }[];
+      };
+      const rawText = data.choices?.[0]?.message?.content?.trim() ?? "";
+      if (!rawText) return null;
+      return JSON.parse(stripJsonCodeFence(rawText)) as unknown;
+    } catch {
+      return null;
+    }
+  };
+
+  if (preferGemini) {
+    const geminiResult = await tryGemini(configuredModel);
+    if (geminiResult !== null) return geminiResult;
+    return tryOpenAi("gpt-4.1-nano");
+  }
+
+  const openAiResult = await tryOpenAi(configuredModel);
+  if (openAiResult !== null) return openAiResult;
+  return tryGemini("gemini-2.5-flash-lite");
+}
+
 export async function analyzeCallLead(
   transcript: string,
   customSystemPrompt?: string,
@@ -213,59 +309,34 @@ export async function analyzeCallLead(
     };
   }
 
-  if (env.openaiApiKey) {
-    try {
-      const instruction = [
-        "You are a precision lead qualification and dynamic data extraction engine for call transcripts.",
-        "Follow the user's analyzer instructions strictly and output valid JSON only.",
-        "",
-        "USER ANALYZER SYSTEM PROMPT:",
-        effectivePrompt,
-        "",
-        "REQUIRED JSON OUTPUT SCHEMA:",
-        "{",
-        '  "temperature": "hot" | "warm" | "cold",',
-        '  "score": number (0 to 100),',
-        '  "summary": "concise 1-2 sentence summary of the lead and call",',
-        '  "reason": "clear explanation of why the lead is hot, warm, or cold",',
-        '  "extractedDetails": {',
-        '    "<snake_case_field_name>": "exact factual value stated by caller (omit fields not mentioned)"',
-        "  }",
-        "}",
-        "",
-        "RULES:",
-        "1. Base classification and extractedDetails ONLY on what the human caller actually said or confirmed.",
-        "2. extractedDetails keys are NOT fixed: dynamically create clear snake_case keys matching whatever information the user's system prompt asks to extract (and any other key lead facts stated by the caller).",
-        "3. Omit or do not invent fields that were not discussed.",
-      ].join("\n");
+  if (env.googleApiKey || env.openaiApiKey) {
+    const instruction = [
+      "You are a precision lead qualification and dynamic data extraction engine for call transcripts.",
+      "Follow the user's analyzer instructions strictly and output valid JSON only.",
+      "",
+      "USER ANALYZER SYSTEM PROMPT:",
+      effectivePrompt,
+      "",
+      "REQUIRED JSON OUTPUT SCHEMA:",
+      "{",
+      '  "temperature": "hot" | "warm" | "cold",',
+      '  "score": number (0 to 100),',
+      '  "summary": "concise 1-2 sentence summary of the lead and call",',
+      '  "reason": "clear explanation of why the lead is hot, warm, or cold",',
+      '  "extractedDetails": {',
+      '    "<snake_case_field_name>": "exact factual value stated by caller (omit fields not mentioned)"',
+      "  }",
+      "}",
+      "",
+      "RULES:",
+      "1. Base classification and extractedDetails ONLY on what the human caller actually said or confirmed.",
+      "2. extractedDetails keys are NOT fixed: dynamically create clear snake_case keys matching whatever information the user's system prompt asks to extract (and any other key lead facts stated by the caller).",
+      "3. Omit or do not invent fields that were not discussed.",
+    ].join("\n");
 
-      const response = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        signal: AbortSignal.timeout(30_000),
-        headers: {
-          Authorization: `Bearer ${env.openaiApiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "gpt-4.1-mini",
-          temperature: 0,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: instruction },
-            { role: "user", content: transcript.slice(0, 30_000) },
-          ],
-        }),
-      });
-      if (response.ok) {
-        const data = (await response.json()) as {
-          choices?: { message?: { content?: string } }[];
-        };
-        const content = data.choices?.[0]?.message?.content ?? "{}";
-        const parsed = JSON.parse(content) as unknown;
-        return normalizeLeadAnalysisPayload(parsed);
-      }
-    } catch {
-      // Fall back to deterministic local analysis if OpenAI is unreachable
+    const parsed = await requestAnalysisJson(instruction, transcript.slice(0, 30_000));
+    if (parsed !== null) {
+      return normalizeLeadAnalysisPayload(parsed);
     }
   }
 
