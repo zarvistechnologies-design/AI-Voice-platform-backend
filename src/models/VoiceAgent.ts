@@ -252,6 +252,10 @@ const voiceAgentSchema = new Schema(
         ],
       },
     },
+    leadAnalyzer: {
+      enabled: { type: Boolean, default: true },
+      systemPrompt: { type: String, trim: true, maxlength: 8000, default: "" },
+    },
     widget: {
       enabled: { type: Boolean, default: false },
       publicKey: { type: String, trim: true, default: "" },

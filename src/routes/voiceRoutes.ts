@@ -40,6 +40,11 @@ import {
   handleTwilioVoiceWebhook,
   handlePlivoVoiceWebhook,
 } from "../controllers/voiceController.js";
+import {
+  getLeadAnalyzer,
+  runLeadAnalyzer,
+  updateLeadAnalyzerPrompt,
+} from "../controllers/leadAnalyzerController.js";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { cancelAutomationRun, checkAutomation, createAutomation, deleteAutomation, generateAutomation, getAutomation, getAutomationRun, listAutomationRuns, listAutomations, listAutomationVersions, publishAutomation, restoreAutomationVersion, rotateAutomationWebhookSecret, saveAutomation, setAutomationStatus, startAutomationRun, startBulkAutomationRuns, testAutomation, triggerAutomationWebhook } from "../controllers/automationController.js";
 import { requireApiScope, requireAuth, requireRole } from "../middleware/auth.js";
@@ -240,3 +245,6 @@ voiceRouter.post("/phone-numbers/import", requireRole("owner", "admin"), require
 voiceRouter.post("/phone-numbers/purchase", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, requireWhiteLabelResourceCapacity("phoneNumbers"), asyncHandler(purchasePhoneNumber));
 voiceRouter.post("/phone-numbers/:phoneNumberId/activate-inbound", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, requireWhiteLabelFeature("inboundCalling"), asyncHandler(activateInboundPhoneNumber));
 voiceRouter.post("/phone-numbers/sync", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(syncPhoneNumbers));
+voiceRouter.get("/lead-analyzer", requireApiScope("read"), asyncHandler(getLeadAnalyzer));
+voiceRouter.put("/lead-analyzer/prompt", requireApiScope("agents:write"), requireRole("owner", "admin", "member"), requireWhiteLabelWriteAccess, asyncHandler(updateLeadAnalyzerPrompt));
+voiceRouter.post("/lead-analyzer/analyze", requireApiScope("calls:trigger"), requireRole("owner", "admin", "member"), requireWhiteLabelWriteAccess, asyncHandler(runLeadAnalyzer));

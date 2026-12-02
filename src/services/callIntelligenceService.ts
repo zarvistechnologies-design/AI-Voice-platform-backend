@@ -7,6 +7,7 @@ import {
   normalizeOpenAIRealtimeModel,
 } from "./modelCatalog.js";
 import { calculateCallCost } from "./modelPricingService.js";
+import { analyzeCallLead, DEFAULT_LEAD_ANALYZER_PROMPT } from "./leadAnalyzerService.js";
 
 function rounded(value: number) {
   return Math.round(value * 1_000_000) / 1_000_000;
@@ -523,7 +524,7 @@ export async function finalizeCallIntelligence(
     call.sentimentLabel = analysis.label;
     call.tags = [...new Set([...call.tags, ...analysis.tags])];
 
-    const agent = await VoiceAgentModel.findById(call.agentId).select("analysisPlan");
+    const agent = await VoiceAgentModel.findById(call.agentId).select("analysisPlan leadAnalyzer");
     const fields = (agent?.analysisPlan?.fields ?? []) as ExtractionField[];
     if (agent?.analysisPlan?.enabled && fields.length) {
       call.structuredOutputStatus = "pending";
@@ -556,8 +557,41 @@ export async function finalizeCallIntelligence(
     } else {
       call.structuredOutputStatus = "skipped";
     }
+
+    if (agent?.leadAnalyzer?.enabled !== false) {
+      const effectiveLeadPrompt =
+        agent?.leadAnalyzer?.systemPrompt?.trim() || DEFAULT_LEAD_ANALYZER_PROMPT;
+      try {
+        const leadResult = await analyzeCallLead(transcript, effectiveLeadPrompt);
+        call.set("leadAnalysis", {
+          temperature: leadResult.temperature,
+          score: leadResult.score,
+          summary: leadResult.summary,
+          reason: leadResult.reason,
+          extractedDetails: leadResult.extractedDetails,
+          promptSnapshot: effectiveLeadPrompt.slice(0, 1000),
+          status: "completed",
+          error: "",
+          analyzedAt: new Date(),
+        });
+      } catch (leadError) {
+        call.set("leadAnalysis", {
+          temperature: "",
+          summary: "",
+          reason: "",
+          extractedDetails: {},
+          promptSnapshot: effectiveLeadPrompt.slice(0, 1000),
+          status: "failed",
+          error: leadError instanceof Error ? leadError.message : String(leadError),
+          analyzedAt: new Date(),
+        });
+      }
+    } else {
+      call.set("leadAnalysis.status", "skipped");
+    }
   } else {
     call.structuredOutputStatus = "skipped";
+    call.set("leadAnalysis.status", "skipped");
   }
   const intelligence: Record<string, unknown> = {
     durationSeconds: call.durationSeconds,
@@ -568,6 +602,7 @@ export async function finalizeCallIntelligence(
     structuredOutput: call.structuredOutput,
     structuredOutputStatus: call.structuredOutputStatus,
     structuredOutputError: call.structuredOutputError,
+    leadAnalysis: call.leadAnalysis,
   };
   if (typeof call.sentimentScore === "number") intelligence.sentimentScore = call.sentimentScore;
   if (call.sentimentLabel) intelligence.sentimentLabel = call.sentimentLabel;
