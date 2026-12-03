@@ -918,6 +918,56 @@ export async function productNameForOrganization(orgId: string, fallback = "Vozo
   return fallback;
 }
 
+export type OrganizationEmailContext = {
+  isWhiteLabel: boolean;
+  ownerUserId: string;
+  productName: string;
+  brand?: EmailBrand;
+  appBaseUrl: string;
+};
+
+export async function resolveEmailContextForOrganization(orgId: string): Promise<OrganizationEmailContext> {
+  const organization = await OrganizationModel.findById(orgId)
+    .select("ownerUserId whiteLabelOwnerAccountId whiteLabelAccountId whiteLabelBrandId")
+    .lean();
+  const ownerUserId = organization?.ownerUserId ? String(organization.ownerUserId) : "";
+  const defaultBaseUrl = env.clientUrl.replace(/\/$/, "");
+  if (!env.whiteLabelEnabled || !organization) {
+    return { isWhiteLabel: false, ownerUserId, productName: "Vozon", appBaseUrl: defaultBaseUrl };
+  }
+  const accountId = organization.whiteLabelAccountId
+    ? String(organization.whiteLabelAccountId)
+    : organization.whiteLabelOwnerAccountId
+      ? String(organization.whiteLabelOwnerAccountId)
+      : "";
+  if (!accountId) {
+    return { isWhiteLabel: false, ownerUserId, productName: "Vozon", appBaseUrl: defaultBaseUrl };
+  }
+  let brand = organization.whiteLabelBrandId
+    ? await WhiteLabelBrandModel.findById(organization.whiteLabelBrandId)
+    : null;
+  if (!brand) {
+    brand = (await WhiteLabelBrandModel.findOne({ accountId, isDefault: true }))
+      ?? (await WhiteLabelBrandModel.findOne({ accountId }).sort({ createdAt: 1 }));
+  }
+  const appDomain = brand
+    ? await WhiteLabelDomainModel.findOne({
+        accountId,
+        brandId: brand._id,
+        kind: "app",
+        status: "active",
+      }).sort({ activatedAt: 1 }).select("hostname").lean()
+    : null;
+  const emailBrand = brand ? emailBrandFromDocument(brand) : undefined;
+  return {
+    isWhiteLabel: true,
+    ownerUserId,
+    productName: emailBrand?.productName?.trim() || "Voice Platform",
+    brand: emailBrand,
+    appBaseUrl: appDomain?.hostname ? `https://${appDomain.hostname}` : "",
+  };
+}
+
 export async function resolveBrandForOrganization(
   orgId: string,
   requestHostname?: string,

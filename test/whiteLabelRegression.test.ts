@@ -45,6 +45,8 @@ import { partnerWhiteLabelEconomics, provisionPartnerCustomer, resendPartnerCust
 import { updateWhiteLabelAccountCommercials } from "../src/controllers/platformWhiteLabelController.js";
 import { WhiteLabelPartnerInvoiceModel } from "../src/models/WhiteLabelPartnerInvoice.js";
 import { PlatformAuditLogModel } from "../src/models/PlatformAuditLog.js";
+import { sendCallbackNotificationEmail } from "../src/services/callbackEmailService.js";
+import { checkAndTriggerBalanceAlerts, sendRechargeSuccessEmail } from "../src/services/emailAutomationService.js";
 import { completeInvitation, previewInvitation } from "../src/controllers/organizationController.js";
 import { AuthSessionModel } from "../src/models/AuthSession.js";
 import { EmailDeliveryModel } from "../src/models/EmailDelivery.js";
@@ -727,7 +729,7 @@ test("resetPassword marks emailVerified true upon redeeming a valid activation o
     passwordResetExpires: new Date(Date.now() + 60_000),
     loginAttempts: 2,
     lockUntil: new Date(Date.now() + 60_000),
-    async save() {},
+    async save() { },
   };
   context.mock.method(UserModel, "findOne", () => ({
     select: async () => userRecord,
@@ -737,7 +739,7 @@ test("resetPassword marks emailVerified true upon redeeming a valid activation o
   let statusCode = 0;
   const response = {
     status(code: number) { statusCode = code; return this; },
-    end() {},
+    end() { },
   };
   await resetPassword({ body: { token: "raw-token", password: "StrongPassword!1" } } as never, response as never);
   assert.equal(statusCode, 204);
@@ -1305,4 +1307,127 @@ test("updateWhiteLabelAccountCommercials persists usageBillingMode and partner i
   );
   assert.equal(economicsPayload?.economics?.[0]?.wholesaleCost, 2.2);
   assert.equal(economicsPayload?.economics?.[0]?.partnerMargin, 0.4);
+});
+
+test("white-label callback, recharge, and balance-alert emails use partner verified sender and branded domain without Vozon leakage", async (context) => {
+  const prevWl = env.whiteLabelEnabled;
+  const prevResendKey = env.resendApiKey;
+  const prevEmailUser = env.emailUser;
+  const prevEmailPass = env.emailPass;
+  env.whiteLabelEnabled = true;
+  env.resendApiKey = "";
+  env.emailUser = "";
+  env.emailPass = "";
+  const deliveries: Array<Record<string, any>> = [];
+  let sendingDomainStatus: "verified" | "pending" = "verified";
+
+  context.mock.method(CallDetailRecordModel, "findById", async () => ({
+    _id: "call-cb-1",
+    ownerId: "wl-org-email",
+    agentId: "agent-cb-1",
+    direction: "inbound",
+    durationSeconds: 45,
+    callbackRequested: true,
+    callbackEmailStatus: "pending",
+    callbackDetails: { callerName: "Sam", callbackNumber: "+15550100", reason: "Pricing" },
+    transcript: [],
+  }) as never);
+
+  context.mock.method(OrganizationModel, "findById", () => ({
+    select: () => ({
+      lean: async () => ({
+        ownerUserId: "wl-owner-user",
+        whiteLabelAccountId: "wl-acc-email",
+        whiteLabelBrandId: "wl-brand-email",
+      }),
+    }),
+  }) as never);
+  context.mock.method(WhiteLabelBrandModel, "findById", async () => ({
+    _id: "wl-brand-email",
+    branding: {
+      productName: "Acme Voice",
+      companyName: "Acme Corp",
+      primaryColor: "#112233",
+      secondaryColor: "#223344",
+      accentColor: "#334455",
+      logoUrl: "https://cdn.acmevoice.test/logo.png",
+    },
+    support: { email: "help@acmevoice.test", websiteUrl: "https://acmevoice.test" },
+    legal: { legalBusinessName: "Acme Corp LLC" },
+    email: {
+      fromName: "Acme Voice Alerts",
+      fromAddress: "alerts@acmevoice.test",
+      replyTo: "help@acmevoice.test",
+      sendingDomainStatus,
+      resendApiKey: "",
+    },
+  }) as never);
+  context.mock.method(WhiteLabelDomainModel, "findOne", () => ({
+    sort: () => ({
+      select: () => ({
+        lean: async () => ({ hostname: "app.acmevoice.test" }),
+      }),
+    }),
+  }) as never);
+  context.mock.method(VoiceAgentModel, "findById", async () => ({
+    _id: "agent-cb-1",
+    name: "Receptionist",
+    callbackEmail: "desk@customer.test",
+  }) as never);
+  context.mock.method(CallDetailRecordModel, "updateOne", async () => ({ modifiedCount: 1 }) as never);
+  context.mock.method(UserModel, "findById", () => ({
+    select: () => ({ lean: async () => ({ name: "Pat", email: "pat@customer.test" }) }),
+  }) as never);
+  context.mock.method(CreditWalletModel, "findOne", () => ({
+    lean: async () => ({ orgId: "wl-org-email", balanceCredits: 0, currency: "USD" }),
+  }) as never);
+  context.mock.method(CreditWalletModel, "updateOne", async () => ({ modifiedCount: 1 }) as never);
+  context.mock.method(EmailDeliveryModel, "create", async (doc: Record<string, unknown>) => {
+    deliveries.push(doc);
+    return { ...doc, status: "preview" } as never;
+  });
+
+  try {
+    await sendCallbackNotificationEmail("call-cb-1");
+
+    const rechargeSent = await sendRechargeSuccessEmail({
+      orgId: "wl-org-email",
+      amountPaidFormatted: "$50.00",
+      creditsAdded: 50,
+      newBalanceCredits: 50,
+      currency: "USD",
+    });
+    assert.equal(rechargeSent, true);
+
+    const alertOutcome = await checkAndTriggerBalanceAlerts("wl-org-email", 0, "USD");
+    assert.equal(alertOutcome, "exhausted");
+    assert.equal(deliveries.length, 3);
+
+    for (const delivery of deliveries) {
+      assert.equal(delivery.userId, "wl-owner-user");
+      assert.equal(delivery.fromName, "Acme Voice");
+      assert.equal(delivery.fromAddress, "alerts@acmevoice.test");
+      assert.equal(delivery.requireVerifiedFromAddress, true);
+      assert.doesNotMatch(`${delivery.subject} ${delivery.text} ${delivery.html ?? ""}`, /Vozon/i);
+    }
+    assert.match(String(deliveries[1].text), /https:\/\/app\.acmevoice\.test\/dashboard\/billing/);
+    assert.match(String(deliveries[2].text), /https:\/\/app\.acmevoice\.test\/dashboard\/billing/);
+
+    // Fail closed when the partner sending domain is not verified yet.
+    sendingDomainStatus = "pending";
+    assert.equal(await sendRechargeSuccessEmail({
+      orgId: "wl-org-email",
+      amountPaidFormatted: "$50.00",
+      creditsAdded: 50,
+      newBalanceCredits: 50,
+      currency: "USD",
+    }), false);
+    assert.equal(await checkAndTriggerBalanceAlerts("wl-org-email", 0, "USD"), "none");
+    assert.equal(deliveries.length, 3);
+  } finally {
+    env.whiteLabelEnabled = prevWl;
+    env.resendApiKey = prevResendKey;
+    env.emailUser = prevEmailUser;
+    env.emailPass = prevEmailPass;
+  }
 });

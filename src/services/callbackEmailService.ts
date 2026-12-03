@@ -1,7 +1,7 @@
 import { CallDetailRecordModel, type CallDetailRecord } from "../models/CallDetailRecord.js";
 import { VoiceAgentModel, type VoiceAgentDocument } from "../models/VoiceAgent.js";
 import { sendTransactionalEmail } from "./emailService.js";
-import { productNameForOrganization } from "./whiteLabelService.js";
+import { resolveEmailContextForOrganization } from "./whiteLabelService.js";
 
 function escapeHtml(text: string): string {
   return text
@@ -186,21 +186,22 @@ export async function sendCallbackNotificationEmail(callId: string): Promise<{
 
     const htmlTranscript = transcriptItems.length
       ? transcriptItems
-          .map((item) => {
-            const isAssistant = item.role === "assistant";
-            const speakerName = isAssistant ? escapeHtml(agent.name) : "Caller";
-            const bg = isAssistant ? "#f0fdf4" : "#f8fafc";
-            const border = isAssistant ? "#86efac" : "#cbd5e1";
-            const color = isAssistant ? "#166534" : "#1e293b";
-            return `<div style="margin-bottom:8px;padding:10px 14px;border-radius:10px;background:${bg};border-left:3px solid ${border}">
+        .map((item) => {
+          const isAssistant = item.role === "assistant";
+          const speakerName = isAssistant ? escapeHtml(agent.name) : "Caller";
+          const bg = isAssistant ? "#f0fdf4" : "#f8fafc";
+          const border = isAssistant ? "#86efac" : "#cbd5e1";
+          const color = isAssistant ? "#166534" : "#1e293b";
+          return `<div style="margin-bottom:8px;padding:10px 14px;border-radius:10px;background:${bg};border-left:3px solid ${border}">
               <div style="font-size:11px;font-weight:bold;color:${color};text-transform:uppercase;margin-bottom:3px">${speakerName}</div>
               <div style="font-size:13px;line-height:1.5;color:#1e293b">${escapeHtml(item.text)}</div>
             </div>`;
-          })
-          .join("")
+        })
+        .join("")
       : '<p style="color:#64748b;font-style:italic">No transcript recorded for this call.</p>';
 
-    const productName = await productNameForOrganization(call.ownerId, "Vozon");
+    const emailContext = await resolveEmailContextForOrganization(call.ownerId);
+    const productName = emailContext.productName;
     const subject = `[Callback Request] ${callerName} (${callbackPhone}) — ${agent.name}`;
 
     const textContent = [
@@ -327,12 +328,19 @@ export async function sendCallbackNotificationEmail(callId: string): Promise<{
 </html>`;
 
     await sendTransactionalEmail({
-      userId: call.ownerId,
+      userId: emailContext.ownerUserId || undefined,
       to: recipientEmail,
       subject,
       kind: "callback",
       text: textContent,
       html: htmlContent,
+      ...(emailContext.isWhiteLabel ? {
+        fromName: emailContext.brand?.productName || productName,
+        fromAddress: emailContext.brand?.fromAddress,
+        replyTo: emailContext.brand?.replyTo,
+        resendApiKey: emailContext.brand?.resendApiKey,
+        requireVerifiedFromAddress: true,
+      } : {}),
     });
 
     await CallDetailRecordModel.updateOne(

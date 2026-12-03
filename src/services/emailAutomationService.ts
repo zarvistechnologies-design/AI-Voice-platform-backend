@@ -12,12 +12,33 @@ import {
   rechargeSuccessEmail,
   userWelcomeEmail,
 } from "./emailTemplates.js";
+import { resolveEmailContextForOrganization, type OrganizationEmailContext } from "./whiteLabelService.js";
 
 const ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-async function isDirectPlatformOrganization(orgId: string): Promise<boolean> {
-  const org = await OrganizationModel.findById(orgId).select("whiteLabelAccountId").lean();
-  return Boolean(org && !org.whiteLabelAccountId);
+async function resolveOrganizationOwnerAndEmailContext(orgId: string): Promise<{
+  ownerUserId: string;
+  emailContext: OrganizationEmailContext;
+} | null> {
+  const org = await OrganizationModel.findById(orgId).select("ownerUserId whiteLabelAccountId").lean();
+  if (!org?.ownerUserId) return null;
+  if (!env.whiteLabelEnabled || !org.whiteLabelAccountId) {
+    return {
+      ownerUserId: String(org.ownerUserId),
+      emailContext: {
+        isWhiteLabel: false,
+        ownerUserId: String(org.ownerUserId),
+        productName: "Vozon",
+        appBaseUrl: env.clientUrl.replace(/\/$/, ""),
+      },
+    };
+  }
+  const emailContext = await resolveEmailContextForOrganization(orgId);
+  if (!emailContext.brand?.fromAddress || !emailContext.appBaseUrl) {
+    // Fail closed rather than sending Vozon-domain links or unverified sender emails.
+    return null;
+  }
+  return { ownerUserId: String(org.ownerUserId), emailContext };
 }
 
 export async function sendUserWelcomeEmail(userId: string, orgId?: string): Promise<boolean> {
@@ -26,8 +47,14 @@ export async function sendUserWelcomeEmail(userId: string, orgId?: string): Prom
     if (!user || user.welcomeEmailSentAt) return false;
 
     if (orgId) {
-      const isDirect = await isDirectPlatformOrganization(orgId);
-      if (!isDirect) return false;
+      const org = await OrganizationModel.findById(orgId).select("whiteLabelAccountId").lean();
+      if (!org || org.whiteLabelAccountId) return false;
+    } else if (env.whiteLabelEnabled) {
+      const hasWhiteLabelOrg = await OrganizationModel.exists({
+        ownerUserId: user._id,
+        whiteLabelAccountId: { $exists: true },
+      });
+      if (hasWhiteLabelOrg) return false;
     }
 
     const dashboardUrl = `${env.clientUrl}/dashboard`;
@@ -66,17 +93,16 @@ export async function sendRechargeSuccessEmail(params: {
   invoiceNumber?: string;
 }): Promise<boolean> {
   try {
-    const isDirect = await isDirectPlatformOrganization(params.orgId);
-    if (!isDirect) return false;
+    const resolved = await resolveOrganizationOwnerAndEmailContext(params.orgId);
+    if (!resolved) return false;
+    const { ownerUserId, emailContext } = resolved;
 
-    const org = await OrganizationModel.findById(params.orgId).select("ownerUserId").lean();
-    if (!org?.ownerUserId) return false;
-
-    const owner = await UserModel.findById(org.ownerUserId).select("name email").lean();
+    const owner = await UserModel.findById(ownerUserId).select("name email").lean();
     if (!owner?.email) return false;
 
-    const billingUrl = `${env.clientUrl}/dashboard/billing`;
+    const billingUrl = `${emailContext.appBaseUrl}/dashboard/billing`;
     const emailContent = rechargeSuccessEmail({
+      brand: emailContext.brand,
       recipientEmail: owner.email,
       recipientName: owner.name,
       amountPaidFormatted: params.amountPaidFormatted,
@@ -88,10 +114,17 @@ export async function sendRechargeSuccessEmail(params: {
     });
 
     await sendTransactionalEmail({
-      userId: String(org.ownerUserId),
+      userId: ownerUserId,
       to: owner.email,
       kind: "recharge",
       ...emailContent,
+      ...(emailContext.isWhiteLabel ? {
+        fromName: emailContext.brand?.productName || emailContext.productName,
+        fromAddress: emailContext.brand?.fromAddress,
+        replyTo: emailContext.brand?.replyTo,
+        resendApiKey: emailContext.brand?.resendApiKey,
+        requireVerifiedFromAddress: true,
+      } : {}),
     });
 
     await resetBalanceAlerts(params.orgId);
@@ -119,41 +152,49 @@ export async function checkAndTriggerBalanceAlerts(
   currency = "USD",
 ): Promise<"exhausted" | "low_balance" | "none"> {
   try {
-    const isDirect = await isDirectPlatformOrganization(orgId);
-    if (!isDirect) return "none";
+    const resolved = await resolveOrganizationOwnerAndEmailContext(orgId);
+    if (!resolved) return "none";
+    const { ownerUserId, emailContext } = resolved;
 
     const wallet = await CreditWalletModel.findOne({ orgId }).lean();
     if (!wallet) return "none";
 
-    const org = await OrganizationModel.findById(orgId).select("ownerUserId").lean();
-    if (!org?.ownerUserId) return "none";
-
-    const owner = await UserModel.findById(org.ownerUserId).select("name email").lean();
+    const owner = await UserModel.findById(ownerUserId).select("name email").lean();
     if (!owner?.email) return "none";
 
+    const effectiveCurrency = (wallet.currency || currency || "USD").toUpperCase();
     const now = Date.now();
     const isExhausted = currentBalanceCredits <= 0.05;
     const isLow = !isExhausted && (
-      currency === "INR" ? currentBalanceCredits <= 150 : currentBalanceCredits <= 2.0
+      effectiveCurrency === "INR" ? currentBalanceCredits <= 150 : currentBalanceCredits <= 2.0
     );
 
-    const rechargeUrl = `${env.clientUrl}/dashboard/billing`;
+    const rechargeUrl = `${emailContext.appBaseUrl}/dashboard/billing`;
+    const brandSender = emailContext.isWhiteLabel ? {
+      fromName: emailContext.brand?.productName || emailContext.productName,
+      fromAddress: emailContext.brand?.fromAddress,
+      replyTo: emailContext.brand?.replyTo,
+      resendApiKey: emailContext.brand?.resendApiKey,
+      requireVerifiedFromAddress: true,
+    } : {};
 
     if (isExhausted) {
       const lastSent = wallet.exhaustedAlertSentAt ? new Date(wallet.exhaustedAlertSentAt).getTime() : 0;
       if (!lastSent || now - lastSent > ALERT_COOLDOWN_MS) {
         const emailContent = balanceExhaustedEmail({
+          brand: emailContext.brand,
           recipientEmail: owner.email,
           recipientName: owner.name,
-          currency,
+          currency: effectiveCurrency,
           rechargeUrl,
         });
 
         await sendTransactionalEmail({
-          userId: String(org.ownerUserId),
+          userId: ownerUserId,
           to: owner.email,
           kind: "balance-exhausted",
           ...emailContent,
+          ...brandSender,
         });
 
         await CreditWalletModel.updateOne(
@@ -166,18 +207,20 @@ export async function checkAndTriggerBalanceAlerts(
       const lastSent = wallet.lowBalanceAlertSentAt ? new Date(wallet.lowBalanceAlertSentAt).getTime() : 0;
       if (!lastSent || now - lastSent > ALERT_COOLDOWN_MS) {
         const emailContent = lowBalanceEmail({
+          brand: emailContext.brand,
           recipientEmail: owner.email,
           recipientName: owner.name,
           currentBalanceCredits,
-          currency,
+          currency: effectiveCurrency,
           rechargeUrl,
         });
 
         await sendTransactionalEmail({
-          userId: String(org.ownerUserId),
+          userId: ownerUserId,
           to: owner.email,
           kind: "low-balance",
           ...emailContent,
+          ...brandSender,
         });
 
         await CreditWalletModel.updateOne(
@@ -208,8 +251,18 @@ export async function processInactivityNudges(): Promise<number> {
 
     let nudgedCount = 0;
     for (const user of inactiveUsers) {
-      const org = await OrganizationModel.findOne({ ownerUserId: user._id }).lean();
+      const org = await OrganizationModel.findOne({
+        ownerUserId: user._id,
+        whiteLabelAccountId: { $exists: false },
+      }).lean();
       if (!org || org.whiteLabelAccountId) continue;
+      if (env.whiteLabelEnabled) {
+        const ownsWhiteLabelCustomer = await OrganizationModel.exists({
+          ownerUserId: user._id,
+          whiteLabelAccountId: { $exists: true },
+        });
+        if (ownsWhiteLabelCustomer) continue;
+      }
 
       const agentCount = await VoiceAgentModel.countDocuments({ ownerId: org._id });
       const callCount = await CallDetailRecordModel.countDocuments({ ownerId: org._id });
