@@ -14,6 +14,7 @@ import { OrganizationMemberModel } from "../models/OrganizationMember.js";
 import { PhoneNumberModel } from "../models/PhoneNumber.js";
 import { VoiceAgentModel } from "../models/VoiceAgent.js";
 import { OrganizationModel } from "../models/Organization.js";
+import { WhiteLabelAccountModel } from "../models/WhiteLabelAccount.js";
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
 import { HttpError } from "../utils/httpError.js";
 import { RECHARGE_GST_RATE_BPS } from "../utils/rechargePricing.js";
@@ -199,7 +200,12 @@ export async function assertCallCapacity(orgId: string) {
         accountId: organization.whiteLabelAccountId,
         status: { $in: ["active", "trialing", "past_due"] },
       })
-      .select("status priceSnapshot allowancesSnapshot usagePricingSnapshot currentPeriodStart currentPeriodEnd graceEndsAt")
+      .select("accountId status priceSnapshot allowancesSnapshot usagePricingSnapshot currentPeriodStart currentPeriodEnd graceEndsAt")
+      .lean()
+    : null;
+  const whiteLabelAccount = whiteLabelSubscription?.accountId
+    ? await WhiteLabelAccountModel.findById(whiteLabelSubscription.accountId)
+      .select("ownerOrgId status billingStatus contract.usageBillingMode")
       .lean()
     : null;
   if (organization?.whiteLabelAccountId) {
@@ -212,6 +218,24 @@ export async function assertCallCapacity(orgId: string) {
       && Boolean(whiteLabelSubscription.graceEndsAt && whiteLabelSubscription.graceEndsAt > new Date());
     if (!whiteLabelSubscription || !(withinGrace || (activeStatus && periodActive))) {
       throw new HttpError(402, "Customer subscription is inactive or expired. Resolve billing before starting calls.");
+    }
+    if (
+      !whiteLabelAccount
+      || whiteLabelAccount.status === "suspended"
+      || whiteLabelAccount.status === "terminated"
+      || whiteLabelAccount.billingStatus === "suspended"
+      || whiteLabelAccount.billingStatus === "cancelled"
+    ) {
+      throw new HttpError(402, "White-label partner account is suspended or inactive. Calls cannot start until partner status is restored.");
+    }
+  }
+  if (whiteLabelAccount && whiteLabelAccount.contract?.usageBillingMode !== "invoice") {
+    const partnerWallet = await ensureCreditWallet(String(whiteLabelAccount.ownerOrgId));
+    const partnerMinimumCredits = roundedCredits(
+      creditBillingSettings.minimumCallStartCredits * usdToWalletRate(partnerWallet.currency, env.costRates.inrPerUsd),
+    );
+    if (partnerWallet.balanceCredits < partnerMinimumCredits) {
+      throw new HttpError(402, "Partner prepaid wallet is insufficient. The partner must add credits before customer calls can start.");
     }
   }
   const usagePricing = (whiteLabelSubscription?.usagePricingSnapshot ?? {}) as Record<string, unknown>;
@@ -497,7 +521,11 @@ export function calculateWhiteLabelUsageCharge(input: {
   } else if (pricingMode === "included_only") {
     targetCharge = 0;
   } else {
-    targetCharge = roundedCredits(wholesaleCost * billableFraction * markupMultiplier);
+    // Apply the partner's retail markup to provider costs only. Pass through
+    // the platform fee separately so it is not marked up as provider usage.
+    targetCharge = roundedCredits(
+      (providerCost * markupMultiplier + platformFee) * billableFraction,
+    );
   }
   return {
     targetCharge,
@@ -516,6 +544,7 @@ type CustomerCharge = {
   providerCost: number;
   platformFee: number;
   wholesaleCost: number;
+  partnerWholesaleCost: number;
   partnerMargin: number;
   currency: "USD" | "INR";
   fxRate: number;
@@ -527,6 +556,10 @@ type CustomerCharge = {
   stt: number;
   tts: number;
   pricingIncomplete: boolean;
+  whiteLabelAccountId?: string;
+  partnerWalletOrgId?: string;
+  partnerAccountId?: string;
+  partnerWalletUsageCostUsd?: number;
 };
 
 async function resolveCustomerCharge(call: {
@@ -558,9 +591,15 @@ async function resolveCustomerCharge(call: {
   );
   const subscription = env.whiteLabelEnabled
     ? await WhiteLabelSubscriptionModel.findOne({ orgId: call.ownerId })
-      .select("planKey planVersion status priceSnapshot usagePricingSnapshot allowancesSnapshot currentPeriodStart currentPeriodEnd")
+      .select("accountId planKey planVersion status priceSnapshot usagePricingSnapshot allowancesSnapshot currentPeriodStart currentPeriodEnd")
       .lean()
     : null;
+  const whiteLabelAccount = subscription?.accountId
+    ? await WhiteLabelAccountModel.findById(subscription.accountId)
+      .select("ownerOrgId contract.usageBillingMode contract.wholesaleMarkupBps")
+      .lean()
+    : null;
+  const usePartnerWallet = Boolean(whiteLabelAccount && whiteLabelAccount.contract?.usageBillingMode !== "invoice");
   if (!subscription) {
     // Existing direct-account wallets may be denominated in INR even though
     // provider/model prices are calculated in USD. Keep the ledger amount and
@@ -571,11 +610,13 @@ async function resolveCustomerCharge(call: {
       .lean();
     const currency = walletCurrency(wallet?.currency);
     const fxRate = usdToWalletRate(currency, env.costRates.inrPerUsd);
+    const baseWholesale = roundedCredits((sourceProviderCost + sourcePlatformFee) * fxRate);
     return {
       targetCharge: roundedCredits(sourceTarget * fxRate),
       providerCost: roundedCredits(sourceProviderCost * fxRate),
       platformFee: roundedCredits(sourcePlatformFee * fxRate),
-      wholesaleCost: roundedCredits((sourceProviderCost + sourcePlatformFee) * fxRate),
+      wholesaleCost: baseWholesale,
+      partnerWholesaleCost: baseWholesale,
       partnerMargin: 0,
       currency,
       fxRate,
@@ -619,12 +660,18 @@ async function resolveCustomerCharge(call: {
     includedSecondsRemaining,
   });
   const { fxRate, providerCost, platformFee, wholesaleCost, pricingMode, markupMultiplier, targetCharge } = calculated;
+  const contractMarkupMultiplier = 1 + Math.max(
+    0,
+    Math.min(100_000, Number(whiteLabelAccount?.contract?.wholesaleMarkupBps ?? 0)),
+  ) / 10_000;
+  const partnerWholesaleCost = roundedCredits(wholesaleCost * contractMarkupMultiplier);
   return {
     targetCharge,
     providerCost,
     platformFee,
     wholesaleCost,
-    partnerMargin: calculated.partnerMargin,
+    partnerWholesaleCost,
+    partnerMargin: roundedCredits(targetCharge - partnerWholesaleCost),
     currency,
     fxRate,
     pricingMode,
@@ -636,6 +683,14 @@ async function resolveCustomerCharge(call: {
     tts: roundedCredits((call.costBreakdown?.tts ?? 0) * fxRate),
     pricingIncomplete:
       call.costBreakdown?.pricingStatus === "unpriced" && pricingMode !== "fixed_per_minute",
+    ...(whiteLabelAccount ? { whiteLabelAccountId: String(whiteLabelAccount._id) } : {}),
+    ...(usePartnerWallet && whiteLabelAccount ? {
+      partnerWalletOrgId: String(whiteLabelAccount.ownerOrgId),
+      partnerAccountId: String(whiteLabelAccount._id),
+      partnerWalletUsageCostUsd: roundedCredits(
+        (sourceProviderCost + sourcePlatformFee) * contractMarkupMultiplier,
+      ),
+    } : {}),
   };
 }
 
@@ -667,6 +722,15 @@ export async function deductCreditsForCall(call: {
   const deductionKey = `call:${call.ownerId}:${call.id}:deduction`;
   const refundKey = `call:${call.ownerId}:${call.id}:refund`;
   await ensureCreditWallet(call.ownerId);
+  const partnerWallet = customerCharge.partnerWalletOrgId
+    ? await ensureCreditWallet(customerCharge.partnerWalletOrgId)
+    : null;
+  const partnerWalletChargeTarget = partnerWallet
+    ? roundedCredits((customerCharge.partnerWalletUsageCostUsd ?? 0) * usdToWalletRate(partnerWallet.currency, env.costRates.inrPerUsd))
+    : 0;
+  const partnerWalletDeductionKey = customerCharge.partnerWalletOrgId && customerCharge.partnerAccountId
+    ? `white-label-partner:${customerCharge.partnerAccountId}:${call.id}:usage`
+    : "";
   const session = await startSession();
   let transaction: HydratedDocument<BillingTransaction> | null = null;
   type WalletAfterDeduction = {
@@ -676,6 +740,7 @@ export async function deductCreditsForCall(call: {
     reloadAmountCredits: number;
   };
   let walletAfter: WalletAfterDeduction | null = null;
+  let partnerWalletAfter: WalletAfterDeduction | null = null;
 
   try {
     await session.withTransaction(async () => {
@@ -683,6 +748,127 @@ export async function deductCreditsForCall(call: {
       // state from a previous attempt may leak into the committed result.
       transaction = null;
       walletAfter = null;
+      partnerWalletAfter = null;
+
+      const markCustomerCallPartnerWalletDebited = async () => {
+        if (!customerCharge.partnerAccountId) return;
+        await BillingTransactionModel.updateMany(
+          { orgId: call.ownerId, callId: call.id, category: "call" },
+          {
+            $set: {
+              "metadata.partnerWalletDebited": true,
+              "metadata.whiteLabelAccountId": customerCharge.partnerAccountId,
+            },
+          },
+          { session },
+        );
+      };
+
+      const settlePartnerWalletUsage = async () => {
+        if (!partnerWallet || !customerCharge.partnerWalletOrgId || !partnerWalletDeductionKey) return;
+        const existingPartnerUsage = await BillingTransactionModel.findOne({ deductionKey: partnerWalletDeductionKey })
+          .select("amountCredits metadata +deductionKey")
+          .session(session);
+        const previousRevision = Number((existingPartnerUsage?.metadata as Record<string, unknown> | undefined)?.partnerBillingUsageRevision ?? -1);
+        if (existingPartnerUsage && call.billingUsageRevision <= previousRevision) {
+          const currentPartnerWallet = await CreditWalletModel.findOne({ orgId: customerCharge.partnerWalletOrgId }).session(session);
+          if (currentPartnerWallet) {
+            partnerWalletAfter = {
+              balanceCredits: currentPartnerWallet.balanceCredits,
+              autoReloadEnabled: currentPartnerWallet.autoReloadEnabled,
+              reloadThresholdCredits: currentPartnerWallet.reloadThresholdCredits,
+              reloadAmountCredits: currentPartnerWallet.reloadAmountCredits,
+            };
+          }
+          await markCustomerCallPartnerWalletDebited();
+          return;
+        }
+
+        const partnerPricingUnpriced = call.costBreakdown?.pricingStatus === "unpriced";
+        const previousCharge = Math.max(0, -Number(existingPartnerUsage?.amountCredits ?? 0));
+        // Incomplete provider pricing may reconcile a prior charge downward,
+        // never create or increase a partner wallet debit before pricing resolves.
+        const effectivePartnerTarget = partnerPricingUnpriced
+          ? Math.min(partnerWalletChargeTarget, previousCharge)
+          : partnerWalletChargeTarget;
+        const partnerDelta = roundedCredits(effectivePartnerTarget - previousCharge);
+        let currentPartnerWallet = await CreditWalletModel.findOne({ orgId: customerCharge.partnerWalletOrgId }).session(session);
+        if (partnerPricingUnpriced && Math.abs(partnerDelta) <= 0.000001) {
+          if (currentPartnerWallet) {
+            partnerWalletAfter = {
+              balanceCredits: currentPartnerWallet.balanceCredits,
+              autoReloadEnabled: currentPartnerWallet.autoReloadEnabled,
+              reloadThresholdCredits: currentPartnerWallet.reloadThresholdCredits,
+              reloadAmountCredits: currentPartnerWallet.reloadAmountCredits,
+            };
+          }
+          if (existingPartnerUsage) {
+            await markCustomerCallPartnerWalletDebited();
+          }
+          return;
+        }
+        if (Math.abs(partnerDelta) > 0.000001) {
+          currentPartnerWallet = await CreditWalletModel.findOneAndUpdate(
+            { orgId: customerCharge.partnerWalletOrgId },
+            { $inc: { balanceCredits: -partnerDelta }, $set: { lastCheckedAt: new Date() } },
+            { new: true, runValidators: true, session },
+          );
+          if (!currentPartnerWallet) throw new Error("Partner wallet disappeared during call settlement.");
+        }
+        if (!currentPartnerWallet) throw new Error("Partner wallet disappeared during call settlement.");
+
+        if (effectivePartnerTarget > 0 || existingPartnerUsage) {
+          await BillingTransactionModel.findOneAndUpdate(
+            { deductionKey: partnerWalletDeductionKey },
+            {
+              $setOnInsert: {
+                orgId: customerCharge.partnerWalletOrgId,
+                category: "call",
+                callId: call.id,
+                deductionKey: partnerWalletDeductionKey,
+              },
+              $set: {
+                type: effectivePartnerTarget >= previousCharge ? "deduction" : "refund",
+                amountCredits: -effectivePartnerTarget,
+                currency: currentPartnerWallet.currency,
+                description: "White-label customer call wholesale usage",
+                balanceAfterCredits: currentPartnerWallet.balanceCredits,
+                breakdown: {
+                  providerCost: customerCharge.providerCost,
+                  platformFee: customerCharge.platformFee,
+                  wholesaleCost: effectivePartnerTarget,
+                  customerCost: targetCharge,
+                  fxRate: usdToWalletRate(currentPartnerWallet.currency, env.costRates.inrPerUsd),
+                  sourceCurrency: "USD",
+                  billingCurrency: currentPartnerWallet.currency,
+                  pricingMode: "partner_wallet_usage",
+                  planKey: customerCharge.planKey,
+                  planVersion: customerCharge.planVersion,
+                  total: effectivePartnerTarget,
+                },
+                metadata: {
+                  kind: "white_label_partner_wallet_usage",
+                  whiteLabelAccountId: customerCharge.partnerAccountId,
+                  customerOrgId: call.ownerId,
+                  partnerWalletChargeUsd: partnerPricingUnpriced
+                    ? roundedCredits(effectivePartnerTarget / usdToWalletRate(currentPartnerWallet.currency, env.costRates.inrPerUsd))
+                    : (customerCharge.partnerWalletUsageCostUsd ?? 0),
+                  partnerBillingUsageRevision: call.billingUsageRevision,
+                  chargeIncreaseBlocked: partnerPricingUnpriced && partnerWalletChargeTarget > previousCharge,
+                },
+              },
+            },
+            { new: true, upsert: true, runValidators: true, session },
+          );
+        }
+        partnerWalletAfter = {
+          balanceCredits: currentPartnerWallet.balanceCredits,
+          autoReloadEnabled: currentPartnerWallet.autoReloadEnabled,
+          reloadThresholdCredits: currentPartnerWallet.reloadThresholdCredits,
+          reloadAmountCredits: currentPartnerWallet.reloadAmountCredits,
+        };
+        await markCustomerCallPartnerWalletDebited();
+      };
 
       const existingAdjustments = await BillingTransactionModel.find({
         orgId: call.ownerId,
@@ -692,7 +878,12 @@ export async function deductCreditsForCall(call: {
         .select("amountCredits metadata createdAt +deductionKey")
         .session(session);
       const latestAdjustment = [...existingAdjustments]
-        .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime())[0] ?? null;
+        .sort((left, right) => {
+          const revDiff = Number((right.metadata as Record<string, unknown> | undefined)?.billingUsageRevision ?? -1)
+            - Number((left.metadata as Record<string, unknown> | undefined)?.billingUsageRevision ?? -1);
+          if (revDiff !== 0) return revDiff;
+          return right.createdAt.getTime() - left.createdAt.getTime();
+        })[0] ?? null;
       const recordedRevisions = existingAdjustments
         .map((item) => Number((item.metadata as Record<string, unknown> | undefined)?.billingUsageRevision))
         .filter(Number.isFinite);
@@ -710,6 +901,7 @@ export async function deductCreditsForCall(call: {
             reloadAmountCredits: currentWallet.reloadAmountCredits,
           };
         }
+        await settlePartnerWalletUsage();
         return;
       }
       const lastSettledUsageRevision = recordedRevisions.length ? Math.max(...recordedRevisions) : -1;
@@ -724,6 +916,7 @@ export async function deductCreditsForCall(call: {
             reloadAmountCredits: currentWallet.reloadAmountCredits,
           };
         }
+        await settlePartnerWalletUsage();
         return;
       }
       const ledgerAmounts = existingAdjustments.map((item) => item.amountCredits);
@@ -740,7 +933,11 @@ export async function deductCreditsForCall(call: {
       const adjustmentKey = delta < 0 ? refundKey : deductionKey;
       const adjustmentType = delta < 0 ? "refund" : "deduction";
       const existingClaim = existingAdjustments.find((item) => item.deductionKey === adjustmentKey) ?? null;
-      if (Math.abs(delta) <= 0.000001) {
+      const recordZeroDeltaWhiteLabelUsage =
+        customerCharge.pricingMode !== "platform"
+        && call.costBreakdown?.pricingStatus !== "unpriced"
+        && (customerCharge.wholesaleCost > 0 || existingAdjustments.length > 0);
+      if (Math.abs(delta) <= 0.000001 && !recordZeroDeltaWhiteLabelUsage) {
         transaction = existingClaim;
         const currentWallet = await CreditWalletModel.findOne({ orgId: call.ownerId }).session(session);
         if (currentWallet) {
@@ -751,23 +948,29 @@ export async function deductCreditsForCall(call: {
             reloadAmountCredits: currentWallet.reloadAmountCredits,
           };
         }
+        await settlePartnerWalletUsage();
         return;
       }
 
       // Wallet and ledger are one transaction. A crash or duplicate finalizer
       // can therefore neither debit/refund without a matching ledger row nor
       // apply the same revision adjustment twice.
-      const wallet = await CreditWalletModel.findOneAndUpdate(
-        { orgId: call.ownerId },
-        { $inc: { balanceCredits: -delta }, $set: { lastCheckedAt: new Date() } },
-        { new: true, runValidators: true, session },
-      );
+      const wallet = Math.abs(delta) > 0.000001
+        ? await CreditWalletModel.findOneAndUpdate(
+            { orgId: call.ownerId },
+            { $inc: { balanceCredits: -delta }, $set: { lastCheckedAt: new Date() } },
+            { new: true, runValidators: true, session },
+          )
+        : await CreditWalletModel.findOne({ orgId: call.ownerId }).session(session);
       if (!wallet) {
         throw new Error("Credit wallet disappeared during call settlement.");
       }
 
       const adjustmentAmount = roundedCredits(Math.abs(delta));
       const claimTotal = roundedCredits(Math.abs(existingClaim?.amountCredits ?? 0) + adjustmentAmount);
+      const zeroChargeDescription = settlementTarget === 0 && Math.abs(delta) <= 0.000001
+        ? `Included plan call usage (${call.durationSeconds} sec)`
+        : `Call usage (${call.durationSeconds} sec)`;
       transaction = await BillingTransactionModel.findOneAndUpdate(
         { deductionKey: adjustmentKey },
         {
@@ -779,11 +982,11 @@ export async function deductCreditsForCall(call: {
             callId: call.id,
             deductionKey: adjustmentKey,
           },
-          $inc: { amountCredits: -delta },
+          $inc: { amountCredits: adjustmentAmount === 0 ? 0 : -delta },
           $set: {
             description: adjustmentType === "refund"
               ? `Call usage reconciliation refund (${call.durationSeconds} sec)`
-              : `Call usage (${call.durationSeconds} sec)`,
+              : zeroChargeDescription,
             balanceAfterCredits: wallet.balanceCredits,
             breakdown: {
               llm: customerCharge.llm,
@@ -792,11 +995,11 @@ export async function deductCreditsForCall(call: {
               telephony: 0,
               providerCost,
               platformFee,
-              customerCost: targetCharge,
+              customerCost: settlementTarget,
               markupMultiplier: customerCharge.markupMultiplier,
               ...(customerCharge.pricingMode !== "platform" ? {
                 wholesaleCost: customerCharge.wholesaleCost,
-                partnerMargin: customerCharge.partnerMargin,
+                partnerMargin: roundedCredits(settlementTarget - customerCharge.partnerWholesaleCost),
                 fxRate: customerCharge.fxRate,
                 sourceCurrency: "USD",
                 billingCurrency: customerCharge.currency,
@@ -812,7 +1015,9 @@ export async function deductCreditsForCall(call: {
               calculatedPlatformFee: platformFee,
               ...(customerCharge.pricingMode !== "platform" ? {
                 wholesaleCost: customerCharge.wholesaleCost,
-                partnerMargin: customerCharge.partnerMargin,
+                partnerWholesaleCost: customerCharge.partnerWholesaleCost,
+                partnerMargin: roundedCredits(settlementTarget - customerCharge.partnerWholesaleCost),
+                ...(customerCharge.whiteLabelAccountId ? { whiteLabelAccountId: customerCharge.whiteLabelAccountId } : {}),
                 fxRate: customerCharge.fxRate,
                 sourceCurrency: "USD",
                 billingCurrency: customerCharge.currency,
@@ -821,7 +1026,7 @@ export async function deductCreditsForCall(call: {
                 planVersion: customerCharge.planVersion,
               } : {}),
               netChargedBeforeAdjustment: netCharged,
-              adjustment: delta,
+              adjustment: adjustmentAmount === 0 ? 0 : delta,
               llmTokens: call.llmTokens,
               sttSeconds: call.sttSeconds,
               ttsCharacters: call.ttsCharacters,
@@ -839,6 +1044,7 @@ export async function deductCreditsForCall(call: {
         reloadThresholdCredits: wallet.reloadThresholdCredits,
         reloadAmountCredits: wallet.reloadAmountCredits,
       };
+      await settlePartnerWalletUsage();
     }, {
       readConcern: { level: "snapshot" },
       writeConcern: { w: "majority" },
@@ -850,6 +1056,10 @@ export async function deductCreditsForCall(call: {
   const finalWallet = walletAfter as WalletAfterDeduction | null;
   if (finalWallet) {
     void checkAndTriggerBalanceAlerts(call.ownerId, finalWallet.balanceCredits);
+  }
+  const finalPartnerWallet = partnerWalletAfter as WalletAfterDeduction | null;
+  if (finalPartnerWallet && customerCharge.partnerWalletOrgId) {
+    void checkAndTriggerBalanceAlerts(customerCharge.partnerWalletOrgId, finalPartnerWallet.balanceCredits);
   }
 
   return transaction;

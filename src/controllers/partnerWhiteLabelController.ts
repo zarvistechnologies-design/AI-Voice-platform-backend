@@ -434,6 +434,10 @@ export async function partnerWhiteLabelEconomics(request: AuthenticatedRequest, 
   const from = new Date(Math.max(requestedFrom.getTime(), Date.now() - 366 * 24 * 60 * 60_000));
   const organizations = await OrganizationModel.find({ whiteLabelAccountId: account._id }).select("_id name").lean();
   const orgIds = organizations.map((organization) => String(organization._id));
+  const contractMarkupMultiplier = 1 + Math.max(
+    0,
+    Math.min(100_000, Number(account.contract?.wholesaleMarkupBps ?? 0)),
+  ) / 10_000;
   const [usageRows, subscriptions] = await Promise.all([
     orgIds.length
       ? BillingTransactionModel.aggregate<{
@@ -444,14 +448,38 @@ export async function partnerWhiteLabelEconomics(request: AuthenticatedRequest, 
           calls: number;
         }>([
           { $match: { orgId: { $in: orgIds }, category: "call", createdAt: { $gte: from } } },
-          { $sort: { createdAt: 1 } },
+          {
+            $addFields: {
+              revisionSort: { $ifNull: ["$metadata.billingUsageRevision", -1] },
+              updatedSort: { $ifNull: ["$updatedAt", "$createdAt"] },
+            },
+          },
+          { $sort: { revisionSort: 1, updatedSort: 1, createdAt: 1 } },
           { $group: { _id: "$callId", latest: { $last: "$$ROOT" } } },
+          {
+            $addFields: {
+              effectiveCustomerCost: { $ifNull: ["$latest.breakdown.customerCost", 0] },
+              effectivePartnerWholesaleCost: {
+                $ifNull: [
+                  "$latest.metadata.partnerWholesaleCost",
+                  {
+                    $multiply: [
+                      { $ifNull: ["$latest.breakdown.wholesaleCost", 0] },
+                      contractMarkupMultiplier,
+                    ],
+                  },
+                ],
+              },
+            },
+          },
           {
             $group: {
               _id: { $ifNull: ["$latest.breakdown.billingCurrency", "$latest.currency"] },
-              customerUsageCharges: { $sum: { $ifNull: ["$latest.breakdown.customerCost", 0] } },
-              wholesaleCost: { $sum: { $ifNull: ["$latest.breakdown.wholesaleCost", 0] } },
-              partnerMargin: { $sum: { $ifNull: ["$latest.breakdown.partnerMargin", 0] } },
+              customerUsageCharges: { $sum: "$effectiveCustomerCost" },
+              wholesaleCost: { $sum: "$effectivePartnerWholesaleCost" },
+              partnerMargin: {
+                $sum: { $subtract: ["$effectiveCustomerCost", "$effectivePartnerWholesaleCost"] },
+              },
               calls: { $sum: 1 },
             },
           },

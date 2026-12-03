@@ -121,6 +121,7 @@ async function unbilledWholesaleMinor(
     wholesaleCost: number;
     billingCurrency: string;
     fxRate: number;
+    partnerWalletDebited: boolean;
   };
   const snapshotsAt = (cutoff: Date) => BillingTransactionModel.aggregate<WholesaleSnapshot>([
       {
@@ -130,8 +131,22 @@ async function unbilledWholesaleMinor(
           createdAt: { $lt: cutoff },
         },
       },
-      { $sort: { createdAt: 1 } },
-      { $group: { _id: "$callId", latest: { $last: "$$ROOT" } } },
+      {
+        $addFields: {
+          revisionSort: { $ifNull: ["$metadata.billingUsageRevision", -1] },
+          updatedSort: { $ifNull: ["$updatedAt", "$createdAt"] },
+        },
+      },
+      { $sort: { revisionSort: 1, updatedSort: 1, createdAt: 1 } },
+      {
+        $group: {
+          _id: "$callId",
+          latest: { $last: "$$ROOT" },
+          anyPartnerWalletDebited: {
+            $max: { $cond: [{ $eq: ["$metadata.partnerWalletDebited", true] }, 1, 0] },
+          },
+        },
+      },
       {
         $project: {
           _id: 0,
@@ -139,11 +154,13 @@ async function unbilledWholesaleMinor(
           wholesaleCost: { $ifNull: ["$latest.breakdown.wholesaleCost", 0] },
           billingCurrency: { $ifNull: ["$latest.breakdown.billingCurrency", "$latest.currency"] },
           fxRate: { $ifNull: ["$latest.breakdown.fxRate", 1] },
+          partnerWalletDebited: { $eq: ["$anyPartnerWalletDebited", 1] },
         },
       },
     ]);
   const [before, after] = await Promise.all([snapshotsAt(usageStart), snapshotsAt(usageEnd)]);
   const asUsd = (row: WholesaleSnapshot) => {
+    if (row.partnerWalletDebited) return 0;
     const cost = Math.max(0, Number(row.wholesaleCost) || 0);
     const fx = Math.max(0.000001, Number(row.fxRate) || env.costRates.inrPerUsd || 1);
     return String(row.billingCurrency).toUpperCase() === "INR" ? cost / fx : cost;

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import mongoose from "mongoose";
 
-import { assertCallCapacity, calculateWhiteLabelUsageCharge, ensureCreditWallet, recentCreditTransactions } from "../src/services/billingService.js";
+import { assertCallCapacity, calculateWhiteLabelUsageCharge, deductCreditsForCall, ensureCreditWallet, recentCreditTransactions } from "../src/services/billingService.js";
 import { BillingTransactionModel } from "../src/models/BillingTransaction.js";
 import { CreditWalletModel } from "../src/models/CreditWallet.js";
 import { CallDetailRecordModel } from "../src/models/CallDetailRecord.js";
@@ -16,6 +17,7 @@ import {
 } from "../src/services/whiteLabelModelAccessService.js";
 import {
   calculateWhiteLabelPartnerInvoice,
+  ensureWhiteLabelPartnerInvoice,
   whiteLabelContractPeriod,
 } from "../src/services/whiteLabelPartnerBillingService.js";
 import {
@@ -39,7 +41,10 @@ import { requireWhiteLabelEnabled } from "../src/middleware/whiteLabelEnabled.js
 import { assertWhiteLabelPublicCallCapacity, requireWhiteLabelCallCapacity } from "../src/middleware/whiteLabelEntitlements.js";
 import { VoiceAgentModel } from "../src/models/VoiceAgent.js";
 import { resetPassword } from "../src/controllers/authController.js";
-import { provisionPartnerCustomer, resendPartnerCustomerActivation } from "../src/controllers/partnerWhiteLabelController.js";
+import { partnerWhiteLabelEconomics, provisionPartnerCustomer, resendPartnerCustomerActivation } from "../src/controllers/partnerWhiteLabelController.js";
+import { updateWhiteLabelAccountCommercials } from "../src/controllers/platformWhiteLabelController.js";
+import { WhiteLabelPartnerInvoiceModel } from "../src/models/WhiteLabelPartnerInvoice.js";
+import { PlatformAuditLogModel } from "../src/models/PlatformAuditLog.js";
 import { completeInvitation, previewInvitation } from "../src/controllers/organizationController.js";
 import { AuthSessionModel } from "../src/models/AuthSession.js";
 import { EmailDeliveryModel } from "../src/models/EmailDelivery.js";
@@ -85,6 +90,7 @@ test("included white-label minutes admit calls with a zero wallet until exhauste
   env.whiteLabelEnabled = true;
   let usedSeconds = 60 * 60;
   const subscription = {
+    accountId: "partner",
     status: "active",
     priceSnapshot: { currency: "USD" },
     allowancesSnapshot: { includedMinutes: 100 },
@@ -93,6 +99,7 @@ test("included white-label minutes admit calls with a zero wallet until exhauste
   };
   context.mock.method(OrganizationModel, "findById", () => ({ select: () => ({ lean: async () => ({ whiteLabelAccountId: "partner" }) }) }) as never);
   context.mock.method(WhiteLabelSubscriptionModel, "findOne", () => ({ select: () => ({ lean: async () => subscription }) }) as never);
+  context.mock.method(WhiteLabelAccountModel, "findById", () => ({ select: () => ({ lean: async () => ({ ownerOrgId: "partner-org", contract: { usageBillingMode: "invoice" } }) }) }) as never);
   context.mock.method(CreditWalletModel, "findOneAndUpdate", async () => ({ balanceCredits: 0, currency: "USD" }) as never);
   context.mock.method(CallDetailRecordModel, "aggregate", async () => [{ seconds: usedSeconds }] as never);
   try {
@@ -272,7 +279,7 @@ test("branded activation email contains no platform-brand leakage", () => {
   assert.doesNotMatch(email.subject + email.text + email.html, /Vozon/i);
 });
 
-test("cost-markup pricing preserves the wholesale, customer, FX, and signed margin snapshots", () => {
+test("cost markup applies to provider cost and passes the platform fee through separately", () => {
   const charge = calculateWhiteLabelUsageCharge({
     providerCostUsd: 1,
     platformFeeUsd: 0.2,
@@ -282,8 +289,8 @@ test("cost-markup pricing preserves the wholesale, customer, FX, and signed marg
     usagePricing: { mode: "cost_markup", markupBps: 2500 },
   });
   assert.equal(charge.wholesaleCost, 1.2);
-  assert.equal(charge.targetCharge, 1.5);
-  assert.equal(charge.partnerMargin, 0.3);
+  assert.equal(charge.targetCharge, 1.45);
+  assert.equal(charge.partnerMargin, 0.25);
   assert.equal(charge.fxRate, 1);
 
   const inr = calculateWhiteLabelUsageCharge({
@@ -297,6 +304,18 @@ test("cost-markup pricing preserves the wholesale, customer, FX, and signed marg
   assert.equal(inr.wholesaleCost, 96.5);
   assert.equal(inr.targetCharge, 106.15);
   assert.equal(inr.partnerMargin, 9.65);
+
+  const thirtyPercent = calculateWhiteLabelUsageCharge({
+    providerCostUsd: 2_000,
+    platformFeeUsd: 0,
+    durationSeconds: 60,
+    currency: "USD",
+    inrPerUsd: 96.5,
+    usagePricing: { mode: "cost_markup", markupBps: 3_000 },
+  });
+  assert.equal(thirtyPercent.targetCharge, 2_600);
+  assert.equal(thirtyPercent.wholesaleCost, 2_000);
+  assert.equal(thirtyPercent.partnerMargin, 600);
 });
 
 test("included minutes and included-only plans do not silently bill the customer", () => {
@@ -309,8 +328,8 @@ test("included minutes and included-only plans do not silently bill the customer
     includedSecondsRemaining: 30,
     usagePricing: { mode: "cost_markup", markupBps: 2500 },
   });
-  assert.equal(partiallyIncluded.targetCharge, 0.75);
-  assert.equal(partiallyIncluded.partnerMargin, -0.45);
+  assert.equal(partiallyIncluded.targetCharge, 0.725);
+  assert.equal(partiallyIncluded.partnerMargin, -0.475);
 
   const includedOnly = calculateWhiteLabelUsageCharge({
     providerCostUsd: 2,
@@ -600,6 +619,7 @@ test("included-only and overage-disabled plans block calls once included minutes
   let usedSeconds = 30 * 60;
   let usagePricingSnapshot: Record<string, unknown> = { mode: "included_only", overageEnabled: true };
   const subscription = {
+    accountId: "partner",
     status: "active",
     priceSnapshot: { currency: "USD" },
     allowancesSnapshot: { includedMinutes: 50 },
@@ -609,6 +629,7 @@ test("included-only and overage-disabled plans block calls once included minutes
   };
   context.mock.method(OrganizationModel, "findById", () => ({ select: () => ({ lean: async () => ({ whiteLabelAccountId: "partner" }) }) }) as never);
   context.mock.method(WhiteLabelSubscriptionModel, "findOne", () => ({ select: () => ({ lean: async () => subscription }) }) as never);
+  context.mock.method(WhiteLabelAccountModel, "findById", () => ({ select: () => ({ lean: async () => ({ ownerOrgId: "partner-org", contract: { usageBillingMode: "invoice" } }) }) }) as never);
   context.mock.method(CreditWalletModel, "findOneAndUpdate", async () => ({ balanceCredits: 250, currency: "USD" }) as never);
   context.mock.method(CallDetailRecordModel, "aggregate", async () => [{ seconds: usedSeconds }] as never);
   try {
@@ -900,4 +921,388 @@ test("previewInvitation and completeInvitation enforce white-label isolation and
   } finally {
     env.whiteLabelEnabled = prevWl;
   }
+});
+
+test("white-label call admission defaults unset usageBillingMode to wallet and enforces partner wallet unless invoice mode is granted", async (context) => {
+  const prevWl = env.whiteLabelEnabled;
+  env.whiteLabelEnabled = true;
+  let usageBillingMode: "invoice" | "wallet" | undefined = undefined;
+  let partnerStatus: "active" | "suspended" = "active";
+  let partnerBalance = 0;
+  const subscription = {
+    accountId: "partner",
+    status: "active",
+    priceSnapshot: { currency: "USD" },
+    allowancesSnapshot: { includedMinutes: 0 },
+    usagePricingSnapshot: { mode: "cost_markup", overageEnabled: true },
+    currentPeriodStart: new Date("2026-11-01T00:00:00Z"),
+    currentPeriodEnd: new Date("2099-12-01T00:00:00Z"),
+  };
+  context.mock.method(OrganizationModel, "findById", () => ({ select: () => ({ lean: async () => ({ whiteLabelAccountId: "partner" }) }) }) as never);
+  context.mock.method(WhiteLabelSubscriptionModel, "findOne", () => ({ select: () => ({ lean: async () => subscription }) }) as never);
+  context.mock.method(WhiteLabelAccountModel, "findById", () => ({
+    select: () => ({
+      lean: async () => ({
+        ownerOrgId: "partner-org",
+        status: partnerStatus,
+        billingStatus: "active",
+        contract: usageBillingMode ? { usageBillingMode } : {},
+      }),
+    }),
+  }) as never);
+  context.mock.method(CreditWalletModel, "findOneAndUpdate", async (filter: { orgId?: string }) => ({
+    balanceCredits: filter.orgId === "partner-org" ? partnerBalance : 10,
+    currency: "USD",
+  }) as never);
+
+  try {
+    await assert.rejects(() => assertCallCapacity("customer-org"), /Partner prepaid wallet is insufficient/i);
+
+    partnerBalance = 10;
+    await assert.doesNotReject(() => assertCallCapacity("customer-org"));
+
+    partnerBalance = 0;
+    usageBillingMode = "invoice";
+    await assert.doesNotReject(() => assertCallCapacity("customer-org"));
+
+    partnerStatus = "suspended";
+    await assert.rejects(() => assertCallCapacity("customer-org"), /partner account is suspended/i);
+  } finally {
+    env.whiteLabelEnabled = prevWl;
+  }
+});
+
+test("included-minute white-label calls in invoice mode record a zero-charge ledger row with wholesale and contract-markup metadata", async (context) => {
+  const prevWl = env.whiteLabelEnabled;
+  env.whiteLabelEnabled = true;
+  let customerWalletIncCalls = 0;
+  let savedCustomerRow: Record<string, any> | null = null;
+
+  context.mock.method(mongoose.connection, "startSession", async () => ({
+    withTransaction: async (callback: () => Promise<void>) => callback(),
+    endSession: async () => undefined,
+  }) as never);
+  context.mock.method(OrganizationModel, "findById", () => ({
+    select: () => ({ lean: async () => ({ whiteLabelAccountId: "partner-acc-1" }) }),
+  }) as never);
+  context.mock.method(WhiteLabelSubscriptionModel, "findOne", () => ({
+    select: () => ({
+      lean: async () => ({
+        accountId: "partner-acc-1",
+        planKey: "growth",
+        planVersion: 2,
+        status: "active",
+        priceSnapshot: { currency: "USD" },
+        usagePricingSnapshot: { mode: "included_only", markupBps: 0 },
+        allowancesSnapshot: { includedMinutes: 100 },
+        currentPeriodStart: new Date("2026-11-01T00:00:00Z"),
+        currentPeriodEnd: new Date("2099-12-01T00:00:00Z"),
+      }),
+    }),
+  }) as never);
+  context.mock.method(WhiteLabelAccountModel, "findById", () => ({
+    select: () => ({
+      lean: async () => ({
+        _id: "partner-acc-1",
+        ownerOrgId: "partner-org-1",
+        contract: { usageBillingMode: "invoice", wholesaleMarkupBps: 1_000 },
+      }),
+    }),
+  }) as never);
+  context.mock.method(CallDetailRecordModel, "aggregate", async () => [{ seconds: 0 }] as never);
+  context.mock.method(CreditWalletModel, "findOneAndUpdate", async (_filter: unknown, update: Record<string, any>) => {
+    if (update?.$inc?.balanceCredits) customerWalletIncCalls++;
+    return { balanceCredits: 0, currency: "USD", autoReloadEnabled: false, reloadThresholdCredits: 0, reloadAmountCredits: 0 } as never;
+  });
+  context.mock.method(CreditWalletModel, "findOne", () => ({
+    lean: async () => ({ balanceCredits: 0, currency: "USD", autoReloadEnabled: false, reloadThresholdCredits: 0, reloadAmountCredits: 0 }),
+    session: async () => ({ balanceCredits: 0, currency: "USD", autoReloadEnabled: false, reloadThresholdCredits: 0, reloadAmountCredits: 0 }),
+  }) as never);
+  context.mock.method(BillingTransactionModel, "find", () => ({
+    select: () => ({ session: async () => [] }),
+  }) as never);
+  context.mock.method(BillingTransactionModel, "findOneAndUpdate", async (_filter: unknown, update: Record<string, any>) => {
+    savedCustomerRow = {
+      ...update.$setOnInsert,
+      amountCredits: update.$inc?.amountCredits ?? 0,
+      ...update.$set,
+    };
+    return savedCustomerRow as never;
+  });
+
+  try {
+    const result = await deductCreditsForCall({
+      id: "call-included-1",
+      ownerId: "customer-org-1",
+      durationSeconds: 60,
+      llmTokens: 500,
+      sttSeconds: 60,
+      ttsCharacters: 300,
+      billingUsageRevision: 1,
+      costBreakdown: {
+        pricingStatus: "exact",
+        llm: 0.4,
+        stt: 0.3,
+        tts: 0.3,
+        providerCost: 1.0,
+        platformFee: 0,
+      },
+    });
+    assert.ok(result);
+    assert.equal(customerWalletIncCalls, 0);
+    assert.equal(savedCustomerRow?.amountCredits, 0);
+    assert.equal(savedCustomerRow?.breakdown.customerCost, 0);
+    assert.equal(savedCustomerRow?.breakdown.wholesaleCost, 1.0);
+    assert.equal(savedCustomerRow?.metadata.partnerWholesaleCost, 1.1);
+    assert.equal(savedCustomerRow?.breakdown.partnerMargin, -1.1);
+    assert.equal(savedCustomerRow?.metadata.partnerWalletDebited, undefined);
+  } finally {
+    env.whiteLabelEnabled = prevWl;
+  }
+});
+
+test("wallet mode blocks unpriced partner wallet debits until priced and marks all call rows debited across reconciliations", async (context) => {
+  const prevWl = env.whiteLabelEnabled;
+  env.whiteLabelEnabled = true;
+  let partnerBalance = 20;
+  let customerBalance = 20;
+  let partnerUsageRow: Record<string, any> | null = null;
+  const customerRows = new Map<string, Record<string, any>>();
+
+  context.mock.method(mongoose.connection, "startSession", async () => ({
+    withTransaction: async (callback: () => Promise<void>) => callback(),
+    endSession: async () => undefined,
+  }) as never);
+  context.mock.method(OrganizationModel, "findById", (id: string) => ({
+    select: () => ({ lean: async () => (id === "customer-org-2" ? { whiteLabelAccountId: "partner-acc-2" } : {}) }),
+  }) as never);
+  context.mock.method(WhiteLabelSubscriptionModel, "findOne", () => ({
+    select: () => ({
+      lean: async () => ({
+        accountId: "partner-acc-2",
+        planKey: "pro",
+        planVersion: 1,
+        status: "active",
+        priceSnapshot: { currency: "USD" },
+        usagePricingSnapshot: { mode: "fixed_per_minute", perMinuteAmountMinor: 200, overageEnabled: true },
+        allowancesSnapshot: { includedMinutes: 0 },
+        currentPeriodStart: new Date("2026-11-01T00:00:00Z"),
+        currentPeriodEnd: new Date("2099-12-01T00:00:00Z"),
+      }),
+    }),
+  }) as never);
+  context.mock.method(WhiteLabelAccountModel, "findById", () => ({
+    select: () => ({
+      lean: async () => ({
+        _id: "partner-acc-2",
+        ownerOrgId: "partner-org-2",
+        contract: { usageBillingMode: "wallet", wholesaleMarkupBps: 1_000 },
+      }),
+    }),
+  }) as never);
+  context.mock.method(CallDetailRecordModel, "aggregate", async () => [{ seconds: 0 }] as never);
+  context.mock.method(CreditWalletModel, "findOneAndUpdate", async (filter: { orgId?: string }, update: Record<string, any>) => {
+    const delta = Number(update?.$inc?.balanceCredits ?? 0);
+    if (filter.orgId === "partner-org-2") {
+      partnerBalance = Math.round((partnerBalance + delta) * 1_000_000) / 1_000_000;
+      return { balanceCredits: partnerBalance, currency: "USD", autoReloadEnabled: false, reloadThresholdCredits: 0, reloadAmountCredits: 0 } as never;
+    }
+    customerBalance = Math.round((customerBalance + delta) * 1_000_000) / 1_000_000;
+    return { balanceCredits: customerBalance, currency: "USD", autoReloadEnabled: false, reloadThresholdCredits: 0, reloadAmountCredits: 0 } as never;
+  });
+  context.mock.method(CreditWalletModel, "findOne", (filter: { orgId?: string }) => {
+    const walletDoc = {
+      balanceCredits: filter.orgId === "partner-org-2" ? partnerBalance : customerBalance,
+      currency: "USD",
+      autoReloadEnabled: false,
+      reloadThresholdCredits: 0,
+      reloadAmountCredits: 0,
+    };
+    return {
+      lean: async () => walletDoc,
+      session: async () => walletDoc,
+    } as never;
+  });
+  context.mock.method(BillingTransactionModel, "findOne", (filter: { deductionKey?: string }) => ({
+    select: () => ({
+      session: async () => (filter.deductionKey?.startsWith("white-label-partner:") ? partnerUsageRow : null),
+    }),
+  }) as never);
+  context.mock.method(BillingTransactionModel, "find", () => ({
+    select: () => ({
+      session: async () => [...customerRows.values()],
+    }),
+  }) as never);
+  context.mock.method(BillingTransactionModel, "findOneAndUpdate", async (filter: { deductionKey: string }, update: Record<string, any>) => {
+    if (filter.deductionKey.startsWith("white-label-partner:")) {
+      partnerUsageRow = {
+        ...(partnerUsageRow ?? update.$setOnInsert),
+        ...update.$set,
+      };
+      return partnerUsageRow as never;
+    }
+    const existing = customerRows.get(filter.deductionKey);
+    const next = {
+      _id: filter.deductionKey,
+      createdAt: existing?.createdAt ?? new Date(),
+      ...(existing ?? update.$setOnInsert),
+      amountCredits: Math.round(((existing?.amountCredits ?? 0) + (update.$inc?.amountCredits ?? 0)) * 1_000_000) / 1_000_000,
+      ...update.$set,
+    };
+    customerRows.set(filter.deductionKey, next);
+    return next as never;
+  });
+  context.mock.method(BillingTransactionModel, "updateMany", async (_filter: unknown, update: Record<string, any>) => {
+    for (const row of customerRows.values()) {
+      row.metadata = {
+        ...(row.metadata ?? {}),
+        partnerWalletDebited: update.$set["metadata.partnerWalletDebited"],
+        whiteLabelAccountId: update.$set["metadata.whiteLabelAccountId"],
+      };
+    }
+    return { modifiedCount: customerRows.size } as never;
+  });
+
+  try {
+    // Revision 1: provider pricing is unpriced; fixed_per_minute customer pays $2,
+    // while partner wallet must NOT be debited yet.
+    await deductCreditsForCall({
+      id: "call-wallet-1",
+      ownerId: "customer-org-2",
+      durationSeconds: 60,
+      llmTokens: 100,
+      sttSeconds: 60,
+      ttsCharacters: 100,
+      billingUsageRevision: 1,
+      costBreakdown: { pricingStatus: "unpriced", providerCost: 1.0, platformFee: 0 },
+    });
+    assert.equal(customerBalance, 18);
+    assert.equal(partnerBalance, 20);
+    assert.equal(partnerUsageRow, null);
+
+    // Revision 2: priced usage ($1.00 * 1.10 = $1.10) arrives and shorter duration reconciles customer down to $1.00 (refund row created).
+    await deductCreditsForCall({
+      id: "call-wallet-1",
+      ownerId: "customer-org-2",
+      durationSeconds: 30,
+      llmTokens: 100,
+      sttSeconds: 30,
+      ttsCharacters: 100,
+      billingUsageRevision: 2,
+      costBreakdown: { pricingStatus: "exact", providerCost: 1.0, platformFee: 0 },
+    });
+    assert.equal(customerBalance, 19);
+    assert.equal(partnerBalance, 18.9);
+    assert.equal(customerRows.size, 2);
+    for (const row of customerRows.values()) {
+      assert.equal(row.metadata.partnerWalletDebited, true);
+    }
+  } finally {
+    env.whiteLabelEnabled = prevWl;
+  }
+});
+
+test("updateWhiteLabelAccountCommercials persists usageBillingMode and partner invoice/economics respect wallet-debited and markup snapshots", async (context) => {
+  const accountId = new mongoose.Types.ObjectId().toString();
+  let savedContract: Record<string, unknown> | null = null;
+  const fakeAccount = {
+    id: accountId,
+    _id: accountId,
+    ownerOrgId: "partner-org-3",
+    slug: "acme-wl",
+    status: "active",
+    contract: {
+      currency: "USD",
+      billingInterval: "month",
+      usageBillingMode: "wallet",
+      platformFeeMinor: 10_000,
+      minimumCommitmentMinor: 0,
+      includedCredits: 0,
+      wholesaleMarkupBps: 1_000,
+    },
+    set(key: string, value: Record<string, unknown>) {
+      if (key === "contract") {
+        savedContract = value;
+        this.contract = value as typeof this.contract;
+      }
+    },
+    async save() { return this; },
+    toObject() { return { _id: accountId, contract: this.contract }; },
+  };
+  context.mock.method(WhiteLabelAccountModel, "findById", async () => fakeAccount as never);
+  context.mock.method(PlatformAuditLogModel, "create", async () => ({}) as never);
+
+  let jsonPayload: any = null;
+  await updateWhiteLabelAccountCommercials(
+    {
+      params: { accountId },
+      body: {
+        reason: "Grant monthly invoice settlement after credit review",
+        contract: {
+          currency: "USD",
+          billingInterval: "month",
+          usageBillingMode: "invoice",
+          platformFeeMinor: 10_000,
+          minimumCommitmentMinor: 0,
+          wholesaleMarkupBps: 1_000,
+        },
+      },
+      user: { id: "admin-1", email: "admin@vozon.ai" },
+      headers: { "user-agent": "node-test" },
+      ip: "127.0.0.1",
+    } as never,
+    { json(payload: unknown) { jsonPayload = payload; } } as never,
+  );
+  assert.equal((savedContract as Record<string, unknown> | null)?.usageBillingMode, "invoice");
+  assert.equal(jsonPayload?.account?.contract?.usageBillingMode, "invoice");
+
+  // Verify partner invoice skips calls debited from wallet while billing invoice-settled calls.
+  let aggregateCutoffIndex = 0;
+  context.mock.method(WhiteLabelPartnerInvoiceModel, "findOne", ((filter: Record<string, unknown>) => {
+    if ("periodStart" in filter) return Promise.resolve(null);
+    return { sort: () => ({ select: () => ({ lean: async () => null }) }) };
+  }) as never);
+  context.mock.method(OrganizationModel, "find", () => ({
+    select: () => ({ lean: async () => [{ _id: "customer-org-3", name: "Cust 3" }] }),
+  }) as never);
+  context.mock.method(BillingTransactionModel, "aggregate", (async (pipeline: Record<string, unknown>[]) => {
+    const isPartnerEconomics = pipeline.some((stage) => "$addFields" in stage && "effectiveCustomerCost" in (stage.$addFields as Record<string, unknown>));
+    if (isPartnerEconomics) {
+      return [{
+        _id: "USD",
+        customerUsageCharges: 2.6,
+        wholesaleCost: 2.2,
+        partnerMargin: 0.4,
+        calls: 2,
+      }];
+    }
+    aggregateCutoffIndex++;
+    if (aggregateCutoffIndex === 1) return []; // before cutoff
+    return [
+      { callId: "wallet-settled-call", wholesaleCost: 1.0, billingCurrency: "USD", fxRate: 1, partnerWalletDebited: true },
+      { callId: "invoice-settled-call", wholesaleCost: 1.0, billingCurrency: "USD", fxRate: 1, partnerWalletDebited: false },
+    ];
+  }) as never);
+  let createdInvoice: Record<string, unknown> | null = null;
+  context.mock.method(WhiteLabelPartnerInvoiceModel, "create", async (doc: Record<string, unknown>) => {
+    createdInvoice = doc;
+    return doc as never;
+  });
+
+  await ensureWhiteLabelPartnerInvoice(fakeAccount as never, new Date("2026-12-15T00:00:00Z"));
+  // Only the $1.00 (100 minor) invoice-settled call is billed (+10% markup = 110 minor), not the wallet-settled call.
+  assert.equal(createdInvoice?.usageWholesaleMinor, 100);
+  assert.equal(createdInvoice?.usageMarkupMinor, 10);
+
+  context.mock.method(WhiteLabelAccountModel, "findOne", async () => fakeAccount as never);
+  context.mock.method(WhiteLabelSubscriptionModel, "find", () => ({
+    select: () => ({ lean: async () => [] }),
+  }) as never);
+  let economicsPayload: any = null;
+  await partnerWhiteLabelEconomics(
+    { query: {}, organization: { id: "partner-org-3" }, user: { id: "partner-user" } } as never,
+    { json(payload: unknown) { economicsPayload = payload; } } as never,
+  );
+  assert.equal(economicsPayload?.economics?.[0]?.wholesaleCost, 2.2);
+  assert.equal(economicsPayload?.economics?.[0]?.partnerMargin, 0.4);
 });
