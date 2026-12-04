@@ -203,7 +203,7 @@ function applyCustomerSnapshotOverrides(
   if (next.limits.members > account.limits!.membersPerCustomer) throw new HttpError(409, "Customer member limit exceeds the platform contract.");
   if (next.limits.phoneNumbers > account.limits!.phoneNumbersPerCustomer) throw new HttpError(409, "Customer phone-number limit exceeds the platform contract.");
   if (next.limits.concurrentCalls > account.limits!.concurrentCallsPerCustomer) throw new HttpError(409, "Customer concurrency limit exceeds the platform contract.");
-  if (next.limits.monthlyMinutes > account.limits!.monthlyMinutesPerCustomer) throw new HttpError(409, "Customer monthly minutes exceed the platform contract.");
+  if (account.limits!.monthlyMinutesPerCustomer > 0 && next.limits.monthlyMinutes > account.limits!.monthlyMinutesPerCustomer) throw new HttpError(409, "Customer monthly minutes exceed the platform contract.");
   if (next.features.developerApi && !account.entitlements!.developerApi) throw new HttpError(409, "Developer API is not included in the platform contract.");
   if (next.features.advancedAnalytics && !account.entitlements!.advancedAnalytics) throw new HttpError(409, "Advanced analytics is not included in the platform contract.");
   if (next.usagePricing.mode === "fixed_per_minute" && next.usagePricing.perMinuteAmountMinor <= 0) {
@@ -367,7 +367,7 @@ function verifyPlanAgainstAccount(plan: ReturnType<typeof parsePlanInput>, accou
   if (plan.limits.members > account.limits!.membersPerCustomer) throw new HttpError(409, "Plan member limit exceeds the platform contract.");
   if (plan.limits.phoneNumbers > account.limits!.phoneNumbersPerCustomer) throw new HttpError(409, "Plan phone-number limit exceeds the platform contract.");
   if (plan.limits.concurrentCalls > account.limits!.concurrentCallsPerCustomer) throw new HttpError(409, "Plan concurrency exceeds the platform contract.");
-  if (plan.limits.monthlyMinutes > account.limits!.monthlyMinutesPerCustomer) throw new HttpError(409, "Plan monthly minutes exceed the platform contract.");
+  if (account.limits!.monthlyMinutesPerCustomer > 0 && plan.limits.monthlyMinutes > account.limits!.monthlyMinutesPerCustomer) throw new HttpError(409, "Plan monthly minutes exceed the platform contract.");
   if (plan.features.developerApi && !account.entitlements!.developerApi) throw new HttpError(409, "Developer API is not included in the platform contract.");
   if (plan.features.advancedAnalytics && !account.entitlements!.advancedAnalytics) throw new HttpError(409, "Advanced analytics is not included in the platform contract.");
   assertWhiteLabelModelAccessSubset(

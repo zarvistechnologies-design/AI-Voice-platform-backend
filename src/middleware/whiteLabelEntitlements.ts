@@ -33,6 +33,7 @@ type SubscriptionContext = {
   id: string;
   status: string;
   billingType?: string;
+  billingMode?: string;
   currentPeriodStart?: Date;
   currentPeriodEnd?: Date;
   graceEndsAt?: Date;
@@ -93,6 +94,7 @@ export async function requireWhiteLabelSubscription(
       id: String(subscription._id),
       status: subscription.status,
       billingType: String((subscription.priceSnapshot as Record<string, unknown> | undefined)?.billingType ?? "subscription"),
+      billingMode: String((subscription as Record<string, unknown>).billingMode ?? "inherit"),
       currentPeriodStart: subscription.currentPeriodStart ?? undefined,
       currentPeriodEnd: subscription.currentPeriodEnd ?? undefined,
       graceEndsAt: subscription.graceEndsAt ?? undefined,
@@ -205,7 +207,8 @@ async function assertCallQuotaAndStatus(context: SubscriptionContext, orgId: str
     }),
   ]);
   const monthlyMinutes = limitValue(context, "monthlyMinutes");
-  if ((usage[0]?.seconds ?? 0) >= monthlyMinutes * 60) {
+  const isPayPerUseRecharge = context.billingMode === "recharge";
+  if (!isPayPerUseRecharge && monthlyMinutes > 0 && (usage[0]?.seconds ?? 0) >= monthlyMinutes * 60) {
     throw new HttpError(402, `Monthly call allowance of ${monthlyMinutes} minutes has been reached.`);
   }
   const includedOnly = context.usagePricing.mode === "included_only";
@@ -259,7 +262,7 @@ export async function assertWhiteLabelPublicCallCapacity(
     orgId,
     accountId: String(organization.whiteLabelAccountId),
   })
-    .select("status priceSnapshot allowancesSnapshot usagePricingSnapshot limitsSnapshot featuresSnapshot modelAccessSnapshot currentPeriodStart currentPeriodEnd graceEndsAt")
+    .select("status billingMode priceSnapshot allowancesSnapshot usagePricingSnapshot limitsSnapshot featuresSnapshot modelAccessSnapshot currentPeriodStart currentPeriodEnd graceEndsAt")
     .lean();
   if (!subscription) {
     throw new HttpError(402, "No white-label subscription is assigned to this workspace.");
@@ -268,6 +271,7 @@ export async function assertWhiteLabelPublicCallCapacity(
     id: String(subscription._id),
     status: subscription.status,
     billingType: String((subscription.priceSnapshot as Record<string, unknown> | undefined)?.billingType ?? "subscription"),
+    billingMode: String((subscription as Record<string, unknown>).billingMode ?? "inherit"),
     allowances: (subscription.allowancesSnapshot ?? {}) as Record<string, unknown>,
     usagePricing: (subscription.usagePricingSnapshot ?? {}) as Record<string, unknown>,
     limits: (subscription.limitsSnapshot ?? {}) as Record<string, unknown>,
