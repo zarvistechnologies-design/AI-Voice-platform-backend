@@ -1,7 +1,9 @@
 import { startSession, Types } from "mongoose";
 import type { Response } from "express";
 
+import { env } from "../config/env.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
+import { CreditWalletModel } from "../models/CreditWallet.js";
 import { OrganizationModel } from "../models/Organization.js";
 import { PlatformAuditLogModel } from "../models/PlatformAuditLog.js";
 import { WhiteLabelAccountModel, type WhiteLabelAccount } from "../models/WhiteLabelAccount.js";
@@ -9,6 +11,7 @@ import { WhiteLabelBrandModel } from "../models/WhiteLabelBrand.js";
 import { WhiteLabelDomainModel } from "../models/WhiteLabelDomain.js";
 import { WhiteLabelPlanModel } from "../models/WhiteLabelPlan.js";
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
+import { ensureCreditWallet, recordCreditTopUp } from "../services/billingService.js";
 import {
   normalizeSlug,
   recordPlatformAudit,
@@ -63,6 +66,7 @@ function contractInput(value: unknown) {
     currency,
     billingInterval,
     usageBillingMode: input.usageBillingMode === "invoice" ? "invoice" : "wallet",
+    setupFeeMinor: integer(input.setupFeeMinor ?? 0, "One-time setup fee", 0, 1_000_000_000_000),
     platformFeeMinor: integer(input.platformFeeMinor ?? 0, "Platform fee", 0, 1_000_000_000_000),
     minimumCommitmentMinor: integer(input.minimumCommitmentMinor ?? 0, "Minimum commitment", 0, 1_000_000_000_000),
     includedCredits: decimal(input.includedCredits ?? 0, "Included credits", 0, 1_000_000_000),
@@ -276,6 +280,44 @@ export async function createWhiteLabelAccount(request: AuthenticatedRequest, res
     WhiteLabelBrandModel.findById(brandId),
   ]);
   if (!account || !brand) throw new Error("White-label account transaction completed without a result.");
+  let initialWalletTopUp: { amountCredits: number; balanceAfterCredits: number; currency: string } | null = null;
+  const initialWalletCredits = Number(account.contract?.includedCredits ?? 0);
+  if (account.contract?.usageBillingMode !== "invoice" && initialWalletCredits > 0) {
+    const contractCurrency = account.contract?.currency === "INR" ? "INR" : "USD";
+    const wallet = await ensureCreditWallet(ownerOrgId);
+    const walletCurrency = wallet.currency === "INR" ? "INR" : "USD";
+    if (walletCurrency !== contractCurrency) {
+      const inrPerUsd = Number.isFinite(env.costRates.inrPerUsd) && env.costRates.inrPerUsd > 0 ? env.costRates.inrPerUsd : 96.5;
+      const fx = contractCurrency === "INR" ? inrPerUsd : 1 / inrPerUsd;
+      const convertedBalance = Number((Number(wallet.balanceCredits ?? 0) * fx).toFixed(6));
+      const convertedLifetime = Number((Number(wallet.lifetimePurchasedCredits ?? 0) * fx).toFixed(6));
+      await CreditWalletModel.updateOne(
+        { orgId: ownerOrgId },
+        {
+          $set: {
+            currency: contractCurrency,
+            balanceCredits: convertedBalance,
+            lifetimePurchasedCredits: Math.max(0, convertedLifetime),
+            lastCheckedAt: new Date(),
+          },
+        },
+      );
+    }
+    const topUpTx = await recordCreditTopUp({
+      orgId: ownerOrgId,
+      amountCredits: initialWalletCredits,
+      expectedCurrency: contractCurrency,
+      category: "adjustment",
+      paymentProvider: "internal",
+      idempotencyKey: `white-label-onboarding-wallet:${account.id}`,
+      description: `Initial partner package wallet balance (${contractCurrency} ${initialWalletCredits})`,
+    });
+    initialWalletTopUp = {
+      amountCredits: topUpTx.amountCredits,
+      balanceAfterCredits: topUpTx.balanceAfterCredits,
+      currency: topUpTx.currency,
+    };
+  }
   await recordPlatformAudit(request, {
     action: "white_label.account_created",
     resource: "white_label_account",
@@ -283,9 +325,9 @@ export async function createWhiteLabelAccount(request: AuthenticatedRequest, res
     accountId: account.id,
     targetOrgId: ownerOrgId,
     reason: String(request.body.reason ?? "Initial white-label approval").trim(),
-    after: { account: account.toObject(), defaultBrandId: brand.id },
+    after: { account: account.toObject(), defaultBrandId: brand.id, initialWalletTopUp },
   });
-  response.status(201).json({ account, defaultBrand: brand });
+  response.status(201).json({ account, defaultBrand: brand, initialWalletTopUp });
 }
 
 export async function getWhiteLabelAccount(request: AuthenticatedRequest, response: Response) {

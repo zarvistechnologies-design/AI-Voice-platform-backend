@@ -54,6 +54,7 @@ const whiteLabelAccountSchema = new Schema(
       currency: { type: String, trim: true, uppercase: true, default: "USD", maxlength: 3 },
       billingInterval: { type: String, enum: ["month", "year"], default: "month" },
       usageBillingMode: { type: String, enum: ["invoice", "wallet"], default: "wallet" },
+      setupFeeMinor: { type: Number, min: 0, default: 0 },
       platformFeeMinor: { type: Number, min: 0, default: 0 },
       minimumCommitmentMinor: { type: Number, min: 0, default: 0 },
       includedCredits: { type: Number, min: 0, default: 0 },

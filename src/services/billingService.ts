@@ -75,7 +75,7 @@ export async function ensureBillingSubscription(orgId: string) {
 
 export async function ensureCreditWallet(orgId: string) {
   const organization = env.whiteLabelEnabled
-    ? await OrganizationModel.findById(orgId).select("whiteLabelAccountId").lean()
+    ? await OrganizationModel.findById(orgId).select("whiteLabelAccountId whiteLabelOwnerAccountId").lean()
     : null;
   const initialCredits = organization?.whiteLabelAccountId ? 0 : creditBillingSettings.initialCredits;
   const whiteLabelSubscription = organization?.whiteLabelAccountId
@@ -85,7 +85,11 @@ export async function ensureCreditWallet(orgId: string) {
   if (organization?.whiteLabelAccountId && subscriptionCurrency !== "INR" && subscriptionCurrency !== "USD") {
     throw new HttpError(409, "Customer subscription has no valid billing currency. Contact the provider before using credits.");
   }
-  const configuredCurrency = String(subscriptionCurrency ?? creditBillingSettings.currency).toUpperCase();
+  const partnerAccount = !organization?.whiteLabelAccountId && organization?.whiteLabelOwnerAccountId
+    ? await WhiteLabelAccountModel.findById(organization.whiteLabelOwnerAccountId).select("contract.currency").lean()
+    : null;
+  const partnerContractCurrency = partnerAccount?.contract?.currency;
+  const configuredCurrency = String(subscriptionCurrency ?? partnerContractCurrency ?? creditBillingSettings.currency).toUpperCase();
   const walletCurrency = configuredCurrency === "INR" ? "INR" : "USD";
   const wallet = await CreditWalletModel.findOneAndUpdate(
     { orgId },
