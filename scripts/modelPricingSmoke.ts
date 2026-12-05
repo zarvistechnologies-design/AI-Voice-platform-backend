@@ -70,8 +70,8 @@ assert.ok(openAIRealtimeCatalog?.models.includes(defaultOpenAIRealtimeModel));
 assert.ok(openAIRealtimeCatalog?.models.includes("gpt-realtime-2.1-mini"));
 assert.equal(normalizeOpenAIRealtimeModel("gpt-realtime"), defaultOpenAIRealtimeModel);
 assert.equal(normalizeOpenAIRealtimeModel("gpt-realtime-2"), defaultOpenAIRealtimeModel);
-assert.equal(normalizeOpenAIRealtimeModel("gpt-4o-realtime-preview"), "gpt-4o-realtime-preview");
-assert.equal(normalizeOpenAIRealtimeModel("gpt-4o-mini-realtime-preview"), "gpt-4o-mini-realtime-preview");
+assert.equal(normalizeOpenAIRealtimeModel("gpt-4o-realtime-preview"), "gpt-realtime-2.1");
+assert.equal(normalizeOpenAIRealtimeModel("gpt-4o-mini-realtime-preview"), "gpt-realtime-2.1-mini");
 
 const geminiRealtimeCatalog = modelCatalog.realtime.find((provider) => provider.provider === "gemini");
 assert.ok(geminiRealtimeCatalog?.models.includes(defaultGeminiRealtimeModel));
@@ -79,13 +79,13 @@ assert.ok(geminiRealtimeCatalog?.models.includes("gemini-3.1-flash-live-preview"
 assert.ok(geminiRealtimeCatalog?.models.includes("gemini-3.1-pro-live-preview"));
 assert.ok(geminiRealtimeCatalog?.models.includes("gemini-2.5-flash-native-audio"));
 assert.ok(geminiRealtimeCatalog?.models.includes("gemini-2.5-pro-native-audio"));
-assert.ok(geminiRealtimeCatalog?.models.includes("gemini-2.0-flash-exp"));
+assert.ok(!geminiRealtimeCatalog?.models.includes("gemini-2.0-flash-exp"));
 assert.equal(defaultGeminiRealtimeModel, "gemini-3.1-flash-live-preview");
 assert.equal(
   normalizeGeminiRealtimeModel("gemini-2.5-flash-native-audio-preview-12-2025"),
   "gemini-2.5-flash-native-audio",
 );
-assert.equal(normalizeGeminiRealtimeModel("gemini-2.0-flash-live-001"), "gemini-2.0-flash-exp");
+assert.equal(normalizeGeminiRealtimeModel("gemini-2.0-flash-live-001"), defaultGeminiRealtimeModel);
 assert.equal(normalizeGeminiRealtimeModel("gemini-3.1-pro-live-preview"), "gemini-3.1-flash-live-preview");
 assert.equal(normalizeGeminiRealtimeModel("gemini-3.1-flash-live-preview"), "gemini-3.1-flash-live-preview");
 

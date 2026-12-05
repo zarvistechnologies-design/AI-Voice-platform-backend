@@ -1,3 +1,4 @@
+import { normalizeOpenAILlmModel } from "./shutdownModels.js";
 import { guidedActionPolicy } from "./guidedActionPolicy.js";
 import { nativeWorkflowDescription } from "./nativeWorkflowService.js";
 import {
@@ -55,6 +56,7 @@ import {
     normalizeMurfTtsModel,
     normalizeOpenAIRealtimeModel,
     normalizeSarvamLlmModel,
+    normalizeSarvamTtsModel,
     voiceLanguages,
 } from "./modelCatalog.js";
 import {
@@ -113,6 +115,7 @@ function normalizeRealtimeModelForAgent(agent: VoiceAgentDocument) {
 }
 
 function normalizeLlmModelForAgent(agent: VoiceAgentDocument) {
+  if (agent.llmProvider === "openai") return normalizeOpenAILlmModel(agent.llmModel);
   if (agent.llmProvider === "gemini") return normalizeGeminiLlmModel(agent.llmModel);
   if (agent.llmProvider === "sarvam") return normalizeSarvamLlmModel(agent.llmModel);
   if (agent.llmProvider === "azure") return normalizeAzureLlmModel(agent.llmModel);
@@ -126,6 +129,7 @@ function normalizeSttModelForAgent(agent: VoiceAgentDocument) {
 }
 
 function normalizeTtsModelForAgent(agent: VoiceAgentDocument) {
+  if (agent.ttsProvider === "sarvam") return normalizeSarvamTtsModel(agent.ttsModel);
   if (agent.ttsProvider === "gemini") return normalizeGeminiTtsModel(agent.ttsModel);
   if (agent.ttsProvider === "elevenlabs") return normalizeElevenLabsTtsModel(agent.ttsModel);
   if (agent.ttsProvider === "deepgram") return normalizeDeepgramTtsModel(agent.ttsModel);

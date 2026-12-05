@@ -1,3 +1,4 @@
+import { availableModelIds } from "./shutdownModels.js";
 import { env } from "../config/env.js";
 import { rememberElevenLabsVoiceRate } from "./elevenLabsPricingService.js";
 
@@ -356,16 +357,16 @@ export const defaultOpenAIRealtimeModel = "gpt-realtime-2.1";
 export const openaiRealtimeModels: readonly string[] = [
   "gpt-realtime-2.1",
   "gpt-realtime-2.1-mini",
-  "gpt-4o-realtime-preview",
-  "gpt-4o-mini-realtime-preview",
 ];
 
 const openaiRealtimeModelAliases: Record<string, string> = {
   "gpt-realtime": "gpt-realtime-2.1",
   "gpt-realtime-2": "gpt-realtime-2.1",
   "gpt-realtime-mini": "gpt-realtime-2.1-mini",
-  "gpt-4o-realtime": "gpt-4o-realtime-preview",
-  "gpt-4o-mini-realtime": "gpt-4o-mini-realtime-preview",
+  "gpt-4o-realtime-preview": "gpt-realtime-2.1",
+  "gpt-4o-mini-realtime-preview": "gpt-realtime-2.1-mini",
+  "gpt-4o-realtime": "gpt-realtime-2.1",
+  "gpt-4o-mini-realtime": "gpt-realtime-2.1-mini",
 };
 
 export function normalizeOpenAIRealtimeModel(model: string) {
@@ -416,7 +417,6 @@ export const geminiRealtimeModels = [
   "gemini-3.1-pro-live-preview",
   "gemini-2.5-flash-native-audio",
   "gemini-2.5-pro-native-audio",
-  "gemini-2.0-flash-exp",
 ] as const;
 
 const geminiRealtimeModelAliases: Record<string, string> = {
@@ -439,7 +439,7 @@ const geminiRealtimeModelAliases: Record<string, string> = {
   "gemini-2.5-flash-exp-native-audio-thinking-dialog": "gemini-2.5-flash-native-audio",
   "gemini-live-2.5-flash-preview": "gemini-2.5-flash-native-audio",
   "gemini-live-2.5-flash-native-audio": "gemini-2.5-flash-native-audio",
-  "gemini-2.0-flash-live-001": "gemini-2.0-flash-exp",
+  "gemini-2.0-flash-live-001": defaultGeminiRealtimeModel,
 };
 
 export const defaultGeminiLlmModel = "gemini-2.5-flash";
@@ -510,7 +510,6 @@ export const defaultSarvamTtsModel = "bulbul:v3";
 export const sarvamTtsModels = [
   "bulbul:v4",
   "bulbul:v3",
-  "bulbul:v2",
 ] as const;
 
 const sarvamTtsModelAliases: Record<string, string> = {
@@ -524,10 +523,11 @@ const sarvamTtsModelAliases: Record<string, string> = {
   "sarvam-v3": "bulbul:v3",
   "sarvam:v3": "bulbul:v3",
   "v3": "bulbul:v3",
-  "bulbul-v2": "bulbul:v2",
-  "sarvam-v2": "bulbul:v2",
-  "sarvam:v2": "bulbul:v2",
-  "v2": "bulbul:v2",
+  "bulbul:v2": "bulbul:v3",
+  "bulbul-v2": "bulbul:v3",
+  "sarvam-v2": "bulbul:v3",
+  "sarvam:v2": "bulbul:v3",
+  "v2": "bulbul:v3",
 };
 
 export function normalizeSarvamTtsModel(model: string) {
@@ -539,7 +539,6 @@ export function normalizeSarvamTtsModel(model: string) {
 export function toSarvamApiTtsModel(model: string): "bulbul:v4-flash" | "bulbul:v3" | "bulbul:v2" {
   const normalized = normalizeSarvamTtsModel(model);
   if (normalized === "bulbul:v4") return "bulbul:v4-flash";
-  if (normalized === "bulbul:v2") return "bulbul:v2";
   return "bulbul:v3";
 }
 
@@ -967,8 +966,6 @@ export const defaultAzureLlmModel = "gpt-4o-mini";
 export const azureLlmModels = [
   "gpt-4o-mini",
   "gpt-4o",
-  "gpt-4-turbo",
-  "gpt-35-turbo",
 ] as const;
 
 export function normalizeAzureLlmModel(model: string) {
@@ -1808,7 +1805,7 @@ export function resolveSarvamSpeaker(voice: string, model: string, language?: st
   if (apiModel !== "bulbul:v4-flash") {
     // For v3 and v2, strip any v4 suffix if present (e.g. shubh_en_narration -> shubh)
     const base = trimmed.split("_")[0];
-    return base || trimmed || "shubh";
+    return sarvamV3Voices.includes(base) ? base : "shubh";
   }
 
   // If already a valid v4 speaker (contains underscore like shubh_en_narration)
@@ -2425,14 +2422,14 @@ export const modelCatalog = {
       provider: "openai",
       label: "OpenAI Realtime",
       configured: Boolean(env.openaiApiKey),
-      models: openaiRealtimeModels,
+      models: availableModelIds("openai", openaiRealtimeModels),
       voices: openaiRealtimeVoices,
     },
     {
       provider: "gemini",
       label: "Gemini Live",
       configured: Boolean(env.googleApiKey),
-      models: geminiRealtimeModels,
+      models: availableModelIds("gemini", geminiRealtimeModels),
       voices: geminiVoices,
     },
   ],
@@ -2441,7 +2438,7 @@ export const modelCatalog = {
       provider: "openai",
       label: "OpenAI",
       configured: Boolean(env.openaiApiKey),
-      models: [
+      models: availableModelIds("openai", [
         "gpt-5.6-luna",
         "gpt-5.4",
         "gpt-5.2",
@@ -2457,31 +2454,31 @@ export const modelCatalog = {
         "gpt-4-turbo",
         "gpt-4",
         "gpt-3.5-turbo",
-      ],
+      ]),
     },
     {
       provider: "gemini",
       label: "Google Gemini",
       configured: Boolean(env.googleApiKey),
-      models: geminiLlmModels,
+      models: availableModelIds("gemini", geminiLlmModels),
     },
     {
       provider: "sarvam",
       label: "Sarvam AI",
       configured: Boolean(env.sarvamApiKey),
-      models: sarvamVoiceLlmModels,
+      models: availableModelIds("sarvam", sarvamVoiceLlmModels),
     },
     {
       provider: "inception",
       label: "Inception Mercury",
       configured: Boolean(env.inceptionApiKey),
-      models: [defaultInceptionLlmModel],
+      models: availableModelIds("inception", [defaultInceptionLlmModel]),
     },
     {
       provider: "azure",
       label: "Azure OpenAI",
       configured: Boolean(env.azureOpenAiApiKey || (env.azureSpeechKey && env.azureOpenAiEndpoint)),
-      models: azureLlmModels,
+      models: availableModelIds("azure", azureLlmModels),
     },
   ],
   stt: [
@@ -2489,39 +2486,39 @@ export const modelCatalog = {
       provider: "openai",
       label: "OpenAI Speech-to-text",
       configured: Boolean(env.openaiApiKey),
-      models: [
+      models: availableModelIds("openai", [
         "gpt-4o-transcribe",
         "gpt-4o-mini-transcribe",
         "gpt-realtime-whisper",
         "whisper-1",
-      ],
+      ]),
     },
     {
       provider: "sarvam",
       label: "Sarvam Speech-to-text",
       configured: Boolean(env.sarvamApiKey),
-      models: ["saaras:v3", "saaras:v2.5", "saarika:v2.5"],
+      models: availableModelIds("sarvam", ["saaras:v3", "saaras:v2.5", "saarika:v2.5"]),
       languages: sarvamSttLanguages,
     },
     {
       provider: "elevenlabs",
       label: "ElevenLabs Speech-to-text",
       configured: Boolean(env.elevenLabsApiKey),
-      models: elevenLabsSttModels,
+      models: availableModelIds("elevenlabs", elevenLabsSttModels),
       languages: voiceLanguages,
     },
     {
       provider: "deepgram",
       label: "Deepgram Speech-to-text",
       configured: Boolean(env.deepgramApiKey),
-      models: deepgramSttModels,
+      models: availableModelIds("deepgram", deepgramSttModels),
       languages: deepgramSttLanguages,
     },
     {
       provider: "cartesia",
       label: "Cartesia Speech-to-text",
       configured: Boolean(env.cartesiaApiKey),
-      models: ["ink-2"],
+      models: availableModelIds("cartesia", ["ink-2"]),
       languages: cartesiaSttLanguages,
       languagesByModel: {
         "ink-2": cartesiaSttLanguages,
@@ -2531,14 +2528,14 @@ export const modelCatalog = {
       provider: "azure",
       label: "Azure Speech-to-text",
       configured: Boolean(env.azureSpeechKey),
-      models: azureSttModels,
+      models: availableModelIds("azure", azureSttModels),
       languages: azureSttLanguages,
     },
     {
       provider: "murf",
       label: "Murf AI Speech-to-text",
       configured: Boolean(env.murfApiKey),
-      models: murfSttModels,
+      models: availableModelIds("murf", murfSttModels),
       languages: murfSttLanguages,
       languagesByModel: murfSttLanguagesByModel,
     },
@@ -2548,21 +2545,21 @@ export const modelCatalog = {
       provider: "openai",
       label: "OpenAI Text-to-speech",
       configured: Boolean(env.openaiApiKey),
-      models: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
+      models: availableModelIds("openai", ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"]),
       voices: openaiVoices,
     },
     {
       provider: "gemini",
       label: "Gemini Text-to-speech",
       configured: Boolean(env.googleApiKey),
-      models: geminiTtsModels,
+      models: availableModelIds("gemini", geminiTtsModels),
       voices: geminiVoices,
     },
     {
       provider: "sarvam",
       label: "Sarvam Text-to-speech",
       configured: Boolean(env.sarvamApiKey),
-      models: ["bulbul:v4", "bulbul:v3", "bulbul:v2"],
+      models: availableModelIds("sarvam", ["bulbul:v4", "bulbul:v3", "bulbul:v2"]),
       voices: sarvamVoices,
       languages: sarvamTtsLanguages,
       voicesByLanguage: voicesByLanguageFromRecommendations(
@@ -2580,7 +2577,7 @@ export const modelCatalog = {
       provider: "elevenlabs",
       label: "ElevenLabs Text-to-speech",
       configured: Boolean(env.elevenLabsApiKey),
-      models: elevenLabsTtsModels,
+      models: availableModelIds("elevenlabs", elevenLabsTtsModels),
       voices: elevenLabsVoices,
       languages: elevenLabsV3Languages,
       languagesByModel: elevenLabsLanguagesByModel,
@@ -2589,7 +2586,7 @@ export const modelCatalog = {
       provider: "cartesia",
       label: "Cartesia Text-to-speech",
       configured: Boolean(env.cartesiaApiKey),
-      models: ["sonic-3.6"],
+      models: availableModelIds("cartesia", ["sonic-3.6"]),
       voices: cartesiaVoices,
       voiceProfiles: cartesiaVoiceProfiles,
       languages: cartesiaTtsLanguages,
@@ -2600,7 +2597,7 @@ export const modelCatalog = {
       provider: "deepgram",
       label: "Deepgram Aura Text-to-speech",
       configured: Boolean(env.deepgramApiKey),
-      models: deepgramTtsModels,
+      models: availableModelIds("deepgram", deepgramTtsModels),
       voices: deepgramAuraVoices,
       voiceProfiles: deepgramAuraVoiceProfiles,
       languages: voiceLanguages.filter((l) => l.code.startsWith("en")),
@@ -2611,7 +2608,7 @@ export const modelCatalog = {
       provider: "azure",
       label: "Azure Speech Text-to-speech",
       configured: Boolean(env.azureSpeechKey),
-      models: azureTtsModels,
+      models: availableModelIds("azure", azureTtsModels),
       voices: azureVoices,
       voiceProfiles: azureVoiceProfiles,
       languages: voiceLanguages,
@@ -2622,7 +2619,7 @@ export const modelCatalog = {
       provider: "murf",
       label: "Murf AI Text-to-speech",
       configured: Boolean(env.murfApiKey),
-      models: murfTtsModels,
+      models: availableModelIds("murf", murfTtsModels),
       voices: murfVoices,
       voiceProfiles: murfVoiceProfiles,
       languages: voiceLanguages,
