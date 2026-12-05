@@ -1599,7 +1599,9 @@ export async function previewVoice(request: AuthenticatedRequest, response: Resp
 
   response
     .set({
-      "Content-Type": "audio/wav",
+      "Content-Type": provider === "elevenlabs" && audio.toString("ascii", 0, 4) !== "RIFF"
+        ? "audio/mpeg"
+        : "audio/wav",
       "Content-Length": String(audio.byteLength),
       "Cache-Control": "no-store",
     })

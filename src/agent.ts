@@ -120,6 +120,7 @@ import {
   isOpenAiGpt41Family,
   needsComplexVoiceReasoning,
   providerLatencyTransports,
+  realtimeEndSilenceMs,
   resolveGeminiVoiceThinking,
   resolveOpenAiVoiceReasoningEffort,
   resolvePipelineTurnStrategy,
@@ -179,8 +180,6 @@ const sarvamVoiceMaxTokens = 1000;
 const sarvamComplexVoiceMaxTokens = 2048;
 const lowLatencyPipelineVadSilenceMs = 150;
 const lowLatencyPipelineEndpointMs = 50;
-const lowLatencyRealtimeVadSilenceMs = 200;
-const lowLatencyGeminiSilenceMs = 300;
 const lowLatencyRealtimeMaxTokens = 800;
 const lowLatencyFluxEagerEotThreshold = 0.4;
 const lowLatencyFluxEotThreshold = 0.7;
@@ -2099,9 +2098,12 @@ function runtimeTurnHandling(
 
 function realtimeSilenceDurationMs(runtime: AgentRuntime) {
   const endpointingMs = Math.round(endpointingDelays(runtime).minDelay);
-  return runtime.realtimeProvider === "gemini"
-    ? Math.min(800, Math.max(lowLatencyGeminiSilenceMs, endpointingMs))
-    : Math.max(lowLatencyRealtimeVadSilenceMs, endpointingMs);
+  return realtimeEndSilenceMs(
+    runtime.realtimeProvider,
+    endpointingMs,
+    runtime.behavior.endpointingMode === "fast" && runtime.backgroundNoise === "none"
+      && runtime.behavior.responseDelayMs === 0,
+  );
 }
 
 function createRealtimeSession(runtime: AgentRuntime) {
@@ -4584,7 +4586,7 @@ export default defineAgent({
       runtime.pipelineMode === "pipeline"
         ? createPipelineSession(
           runtime,
-          vadForRuntime(runtime, ctx.proc.userData.vad),
+          vadForRuntime(runtime, ctx.proc.userData.vad, pipelineTurnStrategy(runtime, sarvamRealtimeSttAvailable)),
           sarvamRealtimeSttAvailable,
         )
         : createRealtimeSession(runtime);

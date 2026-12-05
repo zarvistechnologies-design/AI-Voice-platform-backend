@@ -4,6 +4,17 @@ export type PipelineTurnStrategy =
   | "semantic_audio"
   | "vad";
 
+export function realtimeEndSilenceMs(
+  provider: string,
+  endpointingMs: number,
+  fastQuietTurn: boolean,
+) {
+  if (provider === "gemini") {
+    return Math.min(800, Math.max(fastQuietTurn ? 250 : 300, endpointingMs));
+  }
+  return Math.max(fastQuietTurn ? 180 : 200, endpointingMs);
+}
+
 export type ProviderLlmTransport =
   | "responses_websocket"
   | "generate_content_stream"

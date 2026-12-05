@@ -25,13 +25,25 @@ export class LowLatencySentenceTokenizer extends tokenize.SentenceTokenizer {
   }
 
   override stream() {
+    let firstPhrasePending = true;
     return new tokenize.BufferedSentenceStream((text) => {
       const sentences = this.delegate.tokenize(text);
+      if (firstPhrasePending && sentences.length === 1) {
+        // Chinese and Japanese clauses can continue without a space. Wait
+        // for the next character so grouped digits stay in the same phrase.
+        const clause = text.match(/^.{40,}?(?:[,;，；](?=\s)|[，；、](?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]))/u)?.[0];
+        if (clause) {
+          firstPhrasePending = false;
+          return [clause, text.slice(clause.length)];
+        }
+      }
       // BufferedSentenceStream intentionally retains its final token. An empty
       // sentinel proves the preceding token is complete, so it is emitted now.
-      return terminalPunctuation.test(text) && sentences.length
+      const tokens = terminalPunctuation.test(text) && sentences.length
         ? [...sentences, ""]
         : sentences;
+      if (tokens.length > 1) firstPhrasePending = false;
+      return tokens;
     }, 8, 1);
   }
 }

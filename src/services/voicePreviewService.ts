@@ -14,7 +14,6 @@ import { fetchMurfSpeechStream, MurfTTS, normalizeMurfVoiceId } from "./murfTtsS
 import {
   cartesiaLanguageCode,
   elevenLabsLanguageCode,
-  elevenLabsLibraryPreview,
   murfLanguageLocale,
   normalizeElevenLabsTtsModel,
   normalizeGeminiTtsModel,
@@ -37,7 +36,60 @@ type VoicePreviewInput = {
   voicePitch?: number;
 };
 
-const previewText = "Hi, this is a quick voice preview. You can choose me for your agent.";
+const previewSamples: Record<string, string> = {
+  en: "Hi, this is a quick voice preview. How can I help you today?",
+  hi: "नमस्ते! बताइए, आज मैं आपकी कैसे मदद करूँ?",
+  bn: "নমস্কার! আজ আমি আপনাকে কীভাবে সাহায্য করতে পারি?",
+  ta: "வணக்கம்! இன்று உங்களுக்கு எப்படி உதவ முடியும்?",
+  te: "నమస్కారం! ఈ రోజు మీకు ఎలా సహాయం చేయగలను?",
+  kn: "ನಮಸ್ಕಾರ! ಇಂದು ನಿಮಗೆ ಹೇಗೆ ಸಹಾಯ ಮಾಡಲಿ?",
+  ml: "നമസ്കാരം! ഇന്ന് നിങ്ങളെ എങ്ങനെ സഹായിക്കാം?",
+  mr: "नमस्कार! आज मी तुमची कशी मदत करू?",
+  gu: "નમસ્તે! આજે હું તમારી કેવી રીતે મદદ કરી શકું?",
+  pa: "ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ! ਅੱਜ ਮੈਂ ਤੁਹਾਡੀ ਕਿਵੇਂ ਮਦਦ ਕਰ ਸਕਦਾ ਹਾਂ?",
+  od: "ନମସ୍କାର! ଆଜି ମୁଁ ଆପଣଙ୍କୁ କିପରି ସାହାଯ୍ୟ କରିପାରିବି?",
+  as: "নমস্কাৰ! আজি মই আপোনাক কেনেকৈ সহায় কৰিব পাৰোঁ?",
+  ur: "السلام علیکم! آج میں آپ کی کیا مدد کر سکتا ہوں؟",
+  ne: "नमस्ते! आज म तपाईंलाई कसरी सहयोग गर्न सक्छु?",
+  kok: "नमस्कार! आयज हांव तुमकां कशी मदत करूंक शकता?",
+  ks: "آداب! تُہۍ چھِوا وارے؟",
+  sd: "سلام! اڄ مان توهان جي ڪيئن مدد ڪري سگهان ٿو؟",
+  sa: "नमस्ते! अहं भवतः किं साहाय्यं कर्तुं शक्नोमि?",
+  sat: "ᱡᱚᱦᱟᱨ! ᱟᱢ ᱫᱚ ᱪᱮᱫ ᱞᱮᱠᱟ ᱢᱮᱱᱟᱢᱟ?",
+  mni: "ꯈꯨꯔꯨꯝꯖꯔꯤ! ꯅꯍꯥꯛ ꯀꯔꯝꯅꯥ ꯂꯩꯔꯤꯕꯒꯦ?",
+  brx: "खुलुमबाय! नों माबोरै दं?",
+  mai: "प्रणाम! आइ हम अहाँक कोना मदति कऽ सकैत छी?",
+  doi: "नमस्कार! अज्ज मैं तुंदी केह् मदद करी सकना आं?",
+  es: "¡Hola! ¿En qué puedo ayudarte hoy?",
+  fr: "Bonjour ! Comment puis-je vous aider aujourd’hui ?",
+  pt: "Olá! Como posso ajudar hoje?",
+  ar: "مرحباً! كيف يمكنني مساعدتك اليوم؟",
+  zh: "您好！今天有什么可以帮您的吗？",
+  id: "Halo! Ada yang bisa saya bantu hari ini?",
+  ha: "Sannu! Ta yaya zan iya taimaka muku yau?",
+  vi: "Xin chào! Hôm nay tôi có thể giúp gì cho bạn?",
+  km: "សួស្តី! ថ្ងៃនេះតើខ្ញុំអាចជួយអ្នកអ្វីបានខ្លះ?",
+  lo: "ສະບາຍດີ! ມື້ນີ້ຂ້ອຍຊ່ວຍຫຍັງເຈົ້າໄດ້ແດ່?",
+  my: "မင်္ဂလာပါ။ ဒီနေ့ ဘာကူညီပေးရမလဲ။",
+  ms: "Helo! Bagaimana saya boleh membantu anda hari ini?",
+  yue: "你好！今日有咩可以幫到你？",
+  mn: "Сайн байна уу? Өнөөдөр танд юугаар туслах вэ?",
+  ku: "Silav! Ez îro çawa dikarim alîkariya we bikim?",
+  ru: "Здравствуйте! Чем я могу вам сегодня помочь?",
+  kk: "Сәлеметсіз бе! Бүгін сізге қалай көмектесе аламын?",
+  uz: "Salom! Bugun sizga qanday yordam bera olaman?",
+  ky: "Саламатсызбы! Бүгүн сизге кандай жардам бере алам?",
+  ka: "გამარჯობა! დღეს რით შემიძლია დაგეხმაროთ?",
+  tg: "Салом! Имрӯз ба шумо чӣ гуна кӯмак карда метавонам?",
+  tk: "Salam! Şu gün size nähili kömek edip bilerin?",
+  hy: "Բարև ձեզ։ Ինչո՞վ կարող եմ օգնել այսօր։",
+  sw: "Habari! Ninaweza kukusaidiaje leo?",
+  nl: "Hallo! Waarmee kan ik u vandaag helpen?",
+  gn: "Mba’éichapa! Mba’épepa ikatu roipytyvõ?",
+  qu: "Allin p’unchay! Imaynataq yanapasqayki?",
+  ay: "Kamisaraki! Kunjamsa yanapt’irisma?",
+  srn: "Odi! Fa mi kan yepi yu tide?",
+};
 
 function ensureLiveKitLogger() {
   if (!loggerOptions()) {
@@ -56,9 +108,15 @@ function sarvamV2Pitch(value: unknown) {
   return Math.min(0.75, Math.max(-0.75, (pitch / 10) * 0.75));
 }
 
-function cleanPreviewText(text: unknown) {
-  if (typeof text !== "string") return previewText;
-  return text.trim().replace(/\s+/g, " ").slice(0, 240) || previewText;
+export function resolveVoicePreviewText(input: Pick<VoicePreviewInput, "text" | "language">) {
+  const custom = input.text?.trim().replace(/\s+/g, " ").slice(0, 240);
+  if (custom) return custom;
+  const normalized = input.language.trim().toLowerCase();
+  const language = voiceLanguages.find((item) =>
+    [item.value, item.label, item.code].some((value) => value.toLowerCase() === normalized),
+  );
+  const base = (language?.code ?? normalized).split("-")[0] ?? "en";
+  return previewSamples[base] ?? previewSamples.en!;
 }
 
 function sarvamLanguageCode(languageValue: string) {
@@ -210,8 +268,8 @@ async function elevenLabsDirectTtsPreview(input: VoicePreviewInput): Promise<Buf
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const rawModel = input.model?.trim() || "eleven_flash_v2_5";
-    const text = cleanPreviewText(input.text);
+    const rawModel = previewModel(input);
+    const text = resolveVoicePreviewText(input);
     const response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(input.voice)}`, {
       method: "POST",
       headers: {
@@ -222,10 +280,11 @@ async function elevenLabsDirectTtsPreview(input: VoicePreviewInput): Promise<Buf
       body: JSON.stringify({
         text,
         model_id: rawModel,
+        language_code: elevenLabsLanguageCode(input.language),
         voice_settings: {
           stability: 0.5,
           similarity_boost: 0.75,
-          speed: input.voiceSpeed ?? 1,
+          speed: clampSpeed(input.voiceSpeed),
         },
       }),
       signal: controller.signal,
@@ -245,7 +304,7 @@ async function cartesiaDirectTtsPreview(input: VoicePreviewInput): Promise<Buffe
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
     const rawModel = input.model?.trim() || "sonic-3.6";
-    const text = cleanPreviewText(input.text);
+    const text = resolveVoicePreviewText(input);
     const speed = typeof input.voiceSpeed === "number" && input.voiceSpeed > 0 ? input.voiceSpeed : 1;
     const body: Record<string, unknown> = {
       model_id: rawModel,
@@ -293,7 +352,7 @@ async function murfDirectTtsPreview(input: VoicePreviewInput): Promise<Buffer | 
     const response = await fetchMurfSpeechStream({
       apiKey: env.murfApiKey,
       region: env.murfApiRegion,
-      text: cleanPreviewText(input.text),
+      text: resolveVoicePreviewText(input),
       voiceId: normalizeMurfVoiceId(input.voice),
       model: normalizeMurfTtsModel(input.model),
       format: "WAV",
@@ -315,10 +374,6 @@ async function murfDirectTtsPreview(input: VoicePreviewInput): Promise<Buffer | 
 
 export async function createVoicePreview(input: VoicePreviewInput) {
   ensureLiveKitLogger();
-  if (input.provider === "elevenlabs") {
-    const libraryPreview = await elevenLabsLibraryPreview(input.voice);
-    if (libraryPreview) return libraryPreview;
-  }
   if (input.provider === "cartesia") {
     const directAudio = await cartesiaDirectTtsPreview(input);
     if (directAudio) return directAudio;
@@ -333,7 +388,7 @@ export async function createVoicePreview(input: VoicePreviewInput) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
   const frames: AudioFrame[] = [];
-  const stream = tts.synthesize(cleanPreviewText(input.text), undefined, controller.signal);
+  const stream = tts.synthesize(resolveVoicePreviewText(input), undefined, controller.signal);
 
   try {
     for await (const event of stream) {

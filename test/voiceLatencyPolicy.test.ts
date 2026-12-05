@@ -5,6 +5,7 @@ import {
   isOpenAiGpt41Family,
   needsComplexVoiceReasoning,
   providerLatencyTransports,
+  realtimeEndSilenceMs,
   resolveGeminiVoiceThinking,
   resolveOpenAiVoiceReasoningEffort,
   resolvePipelineTurnStrategy,
@@ -15,6 +16,14 @@ import {
   supportsAdaptivePipelineInterruptions,
   voiceTurnNeedsToolResultReasoning,
 } from "../src/services/voiceLatencyPolicy.js";
+
+test("realtime fast quiet turns shorten only the minimum silence window", () => {
+  for (const [provider, fast, normal] of [["gemini", 250, 300], ["openai", 180, 200]] as const) {
+    assert.equal(realtimeEndSilenceMs(provider, 50, true), fast);
+    assert.equal(realtimeEndSilenceMs(provider, 50, false), normal);
+    assert.equal(realtimeEndSilenceMs(provider, 400, true), 400);
+  }
+});
 
 test("uses Deepgram Flux endpointing instead of adding a second VAD wait", () => {
   assert.equal(resolvePipelineTurnStrategy({
