@@ -199,12 +199,25 @@ async function enrichCampaignLeads(leads: Record<string, unknown>[], weights?: S
         }
       : null;
     const qa = weights ? qaForLead(lead, latestCall as Record<string, unknown> | null, weights) : null;
+    const callHistory = [...attempts]
+      .reverse()
+      .map((attempt, index) => ({
+        _id: String(attempt._id),
+        attemptNumber: index + 1,
+        status: attempt.status,
+        durationSeconds: attempt.durationSeconds ?? 0,
+        endReason: attempt.endReason ?? "",
+        errorMessage: attempt.errorMessage ?? "",
+        createdAt: attempt.createdAt,
+        startedAt: attempt.startedAt ?? null,
+      }));
     return {
       ...lead,
       attributedRevenue: campaignAmountInr(lead.attributedRevenue, lead.revenueCurrency),
       revenueCurrency: "INR",
       attempts: attempts.length,
       latestCall,
+      callHistory,
       callback: callbackByLead.get(String(lead._id)) ?? null,
       ...(qa ? { qaScore: qa.score, qaGrade: qa.grade, qaChecks: qa.checks } : {}),
     };
@@ -736,10 +749,17 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
   const campaign = await findCampaign(request);
   await backfillCampaignOutcomes(campaign._id, campaign.ownerId);
   const weights = scorecardWeights(campaign);
-  const [leadGroups, callGroups, contactCallGroups, eventGroups, revenueGroups, callTimeline, outcomeTimeline] = await Promise.all([
+  const [leadGroups, callGroups, contactCallGroups, eventGroups, revenueGroups, callTimeline, outcomeTimeline, attemptCalls] = await Promise.all([
     CampaignLeadModel.aggregate<{
       _id: null;
       total: number;
+      statusQueued: number;
+      statusActive: number;
+      statusRetryWait: number;
+      statusCompleted: number;
+      statusFailed: number;
+      statusSuppressed: number;
+      statusCancelled: number;
       classified: number;
       qualified: number;
       followUp: number;
@@ -762,6 +782,13 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
         $group: {
           _id: null,
           total: { $sum: 1 },
+          statusQueued: { $sum: { $cond: [{ $eq: ["$status", "queued"] }, 1, 0] } },
+          statusActive: { $sum: { $cond: [{ $in: ["$status", ["leased", "active"]] }, 1, 0] } },
+          statusRetryWait: { $sum: { $cond: [{ $eq: ["$status", "retry_wait"] }, 1, 0] } },
+          statusCompleted: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
+          statusFailed: { $sum: { $cond: [{ $eq: ["$status", "failed"] }, 1, 0] } },
+          statusSuppressed: { $sum: { $cond: [{ $eq: ["$status", "suppressed"] }, 1, 0] } },
+          statusCancelled: { $sum: { $cond: [{ $eq: ["$status", "cancelled"] }, 1, 0] } },
           classified: { $sum: { $cond: [{ $ne: [{ $ifNull: ["$outcome", "unknown"] }, "unknown"] }, 1, 0] } },
           qualified: { $sum: { $cond: [{ $eq: ["$outcome", "qualified"] }, 1, 0] } },
           followUp: { $sum: { $cond: [{ $eq: ["$outcome", "follow_up"] }, 1, 0] } },
@@ -794,7 +821,7 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
         $group: {
           _id: null,
           attempts: { $sum: 1 },
-          connected: { $sum: { $cond: [{ $ne: ["$startedAt", null] }, 1, 0] } },
+          connected: { $sum: { $cond: [{ $ne: [{ $ifNull: ["$startedAt", null] }, null] }, 1, 0] } },
           voicemail: { $sum: { $cond: ["$voicemailDetected", 1, 0] } },
           failed: { $sum: { $cond: [{ $eq: ["$status", "failed"] }, 1, 0] } },
           totalCost: {
@@ -819,7 +846,7 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
       {
         $group: {
           _id: "$campaignLeadId",
-          connected: { $max: { $cond: [{ $ne: ["$startedAt", null] }, 1, 0] } },
+          connected: { $max: { $cond: [{ $ne: [{ $ifNull: ["$startedAt", null] }, null] }, 1, 0] } },
         },
       },
       {
@@ -894,7 +921,7 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
         $group: {
           _id: { $dateToString: { date: { $ifNull: ["$startedAt", "$createdAt"] }, format: "%Y-%m-%d", timezone: campaign.timezone } },
           attempts: { $sum: 1 },
-          connected: { $sum: { $cond: [{ $ne: ["$startedAt", null] }, 1, 0] } },
+          connected: { $sum: { $cond: [{ $ne: [{ $ifNull: ["$startedAt", null] }, null] }, 1, 0] } },
           cost: {
             $sum: {
               $multiply: [
@@ -926,9 +953,20 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
       { $sort: { _id: 1 } },
       { $limit: 90 },
     ]),
+    CallDetailRecordModel.find({ campaignId: campaign._id })
+      .sort({ createdAt: 1 })
+      .select("campaignLeadId status startedAt endReason errorMessage")
+      .lean(),
   ]);
   const leads = leadGroups[0] ?? {
     total: campaign.totalLeads,
+    statusQueued: 0,
+    statusActive: 0,
+    statusRetryWait: 0,
+    statusCompleted: 0,
+    statusFailed: 0,
+    statusSuppressed: 0,
+    statusCancelled: 0,
     classified: 0,
     qualified: 0,
     followUp: 0,
@@ -976,14 +1014,59 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
     classified: outcomeByDay.get(item._id)?.classified ?? 0,
     cost: Math.round(item.cost * 1_000_000) / 1_000_000,
   }));
+  const attemptIndexByLead = new Map<string, number>();
+  const attemptBuckets = new Map<number, { totalCalls: number; connected: number; failed: number }>();
+  const failureReasonCounts = new Map<string, number>();
+  for (const call of attemptCalls) {
+    const leadKey = call.campaignLeadId ? String(call.campaignLeadId) : String(call._id);
+    const attemptNumber = (attemptIndexByLead.get(leadKey) ?? 0) + 1;
+    attemptIndexByLead.set(leadKey, attemptNumber);
+    const bucket = attemptBuckets.get(attemptNumber) ?? { totalCalls: 0, connected: 0, failed: 0 };
+    bucket.totalCalls += 1;
+    if (call.startedAt) bucket.connected += 1;
+    if (call.status === "failed" || call.status === "cancelled") {
+      bucket.failed += 1;
+      const reason = String(call.errorMessage || call.endReason || "Call failed").trim() || "Call failed";
+      failureReasonCounts.set(reason, (failureReasonCounts.get(reason) ?? 0) + 1);
+    }
+    attemptBuckets.set(attemptNumber, bucket);
+  }
+  const attemptBreakdown = Array.from(attemptBuckets.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([attemptNumber, bucket]) => ({
+      attemptNumber,
+      label: attemptNumber === 1 ? "Attempt 1 (Initial)" : `Attempt ${attemptNumber} (Retry ${attemptNumber - 1})`,
+      totalCalls: bucket.totalCalls,
+      connected: bucket.connected,
+      failed: bucket.failed,
+      connectionRate: bucket.totalCalls ? Math.round((bucket.connected / bucket.totalCalls) * 1000) / 10 : 0,
+    }));
+  const failureReasons = Array.from(failureReasonCounts.entries())
+    .sort(([, a], [, b]) => b - a)
+    .slice(0, 6)
+    .map(([reason, count]) => ({ reason, count }));
+
   response.json({
     campaign: {
       _id: campaign.id,
       name: campaign.name,
       status: campaign.status,
       timezone: campaign.timezone,
+      maxAttempts: campaign.maxAttempts,
+      retryGapSeconds: campaign.retryGapSeconds,
       scorecard: weights,
     },
+    leadStatusCounts: {
+      queued: leads.statusQueued,
+      active: leads.statusActive,
+      retryWait: leads.statusRetryWait,
+      completed: leads.statusCompleted,
+      failed: leads.statusFailed,
+      suppressed: leads.statusSuppressed,
+      cancelled: leads.statusCancelled,
+    },
+    attemptBreakdown,
+    failureReasons,
     summary: {
       contacts: leads.total,
       attempts: calls.attempts,
