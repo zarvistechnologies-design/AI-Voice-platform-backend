@@ -11,7 +11,7 @@ import {
   updateCallRecording,
   updateCallParticipant,
 } from "../services/callRecordService.js";
-import { endCallRooms, refreshCallParticipantNumbers } from "../services/livekitService.js";
+import { endCallRooms, ensureCallRecordingStarted, refreshCallParticipantNumbers } from "../services/livekitService.js";
 import { HttpError } from "../utils/httpError.js";
 
 const receiver = new WebhookReceiver(env.livekitApiKey, env.livekitApiSecret);
@@ -102,7 +102,16 @@ export async function receiveLivekitWebhook(request: Request, response: Response
       // while outbound agent joins must not count unanswered ringing time.
       await ensureCallRecordForRoom(roomName, event.room?.metadata);
     } else {
-      await markCallActive(roomName, event.room?.metadata);
+      const activeCall = await markCallActive(roomName, event.room?.metadata);
+      if (activeCall) {
+        void ensureCallRecordingStarted(roomName, activeCall).catch((error) => {
+          console.error(JSON.stringify({
+            event: "webhook-call-recording-start-failed",
+            roomName,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        });
+      }
     }
     if (event.participant) await updateCallParticipant(roomName, event.participant);
     await refreshCallParticipantNumbers(roomName).catch(() => undefined);

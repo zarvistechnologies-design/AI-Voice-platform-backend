@@ -28,7 +28,7 @@ import {
 import { env } from "../config/env.js";
 import { CallDetailRecordModel } from "../models/CallDetailRecord.js";
 import { PhoneNumberModel } from "../models/PhoneNumber.js";
-import type { VoiceAgentDocument } from "../models/VoiceAgent.js";
+import { VoiceAgentModel, type VoiceAgentDocument } from "../models/VoiceAgent.js";
 import { HttpError } from "../utils/httpError.js";
 import { formatSipOutboundDestination, resolveSipOutboundFromNumber } from "../utils/phoneNumber.js";
 import {
@@ -319,16 +319,29 @@ export async function startCallRecording(roomName: string, callId = "") {
     return null;
   }
 
-  const existing = await CallDetailRecordModel.findOne({ livekitRoomName: roomName })
-    .select("recordingEgressId recordingStatus")
-    .lean();
-  if (existing?.recordingEgressId && ["starting", "active"].includes(existing.recordingStatus)) {
-    return null;
-  }
-
   const key = recordingKey(roomName, callId);
   const url = recordingPublicUrl(key);
-  await updateCallRecording({ roomName, status: "starting", key, url });
+  const claimed = await CallDetailRecordModel.findOneAndUpdate(
+    {
+      livekitRoomName: roomName,
+      recordingStatus: { $in: ["", "failed"] },
+    },
+    {
+      $set: {
+        recordingStatus: "starting",
+        recordingError: "",
+        recordingKey: key,
+        recordingUrl: url,
+      },
+      $inc: { terminalDataRevision: 1 },
+    },
+    { new: true },
+  )
+    .select("_id")
+    .lean();
+  if (!claimed) {
+    return null;
+  }
 
   try {
     const egress = new EgressClient(apiUrl(), env.livekitApiKey, env.livekitApiSecret);
@@ -360,6 +373,32 @@ export async function startCallRecording(roomName: string, callId = "") {
     });
     return null;
   }
+}
+
+export async function ensureCallRecordingStarted(
+  roomName: string,
+  call?: { id?: string; _id?: unknown; agentId?: unknown; recordingStatus?: string } | null,
+) {
+  const status = call?.recordingStatus ?? "";
+  if (["starting", "active", "completed"].includes(status)) return null;
+
+  const record = call?.agentId
+    ? call
+    : await CallDetailRecordModel.findOne({ livekitRoomName: roomName })
+        .select("_id agentId recordingStatus")
+        .lean();
+  if (!record?.agentId) return null;
+  if (["starting", "active", "completed"].includes(record.recordingStatus ?? "")) return null;
+
+  const agent = await VoiceAgentModel.findById(record.agentId)
+    .select("callSettings.recordingEnabled")
+    .lean();
+  if (!agent?.callSettings?.recordingEnabled) return null;
+
+  const callId =
+    ("id" in record && typeof record.id === "string" ? record.id : "") ||
+    (record._id ? String(record._id) : "");
+  return startCallRecording(roomName, callId);
 }
 
 export function inferredLiveKitSipUri() {
