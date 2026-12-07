@@ -14,6 +14,10 @@ const invalidatedInFlightLoads = new Set<string>();
 const bypassUntilByOrganization = new Map<string, number>();
 const bypassTimersByOrganization = new Map<string, NodeJS.Timeout>();
 const pendingInvalidations = new Map<string, number>();
+const localFallbackCache = new Map<string, { generation: number; expiresAt: number; value: unknown }>();
+const localGenerationByOrg = new Map<string, number>();
+const LOCAL_CACHE_MAX_ENTRIES = 1500;
+const LOCAL_CACHE_TTL_MS = Math.min(Math.max(env.dashboardCacheTtlSeconds, 5), 15) * 1_000;
 let lastErrorLogAt = 0;
 let globalBypassUntil = 0;
 let pendingInvalidationRetryTimer: NodeJS.Timeout | undefined;
@@ -178,6 +182,48 @@ export async function cachedDashboardRead<T>(
   loader: () => Promise<T>,
   options: { isCacheable?: (value: T) => boolean } = {},
 ): Promise<T> {
+  if (!redisClient) {
+    if (localBypassActive(organizationId)) return loader();
+    const localGen = localGenerationByOrg.get(organizationId) ?? 0;
+    const localKey = dataKey(organizationId, resource);
+    const cached = localFallbackCache.get(localKey);
+    if (
+      cached &&
+      cached.generation === localGen &&
+      cached.expiresAt > Date.now() &&
+      (options.isCacheable?.(cached.value as T) ?? true)
+    ) {
+      return cached.value as T;
+    }
+    const localInFlightKey = `${localKey}:local:${localGen}`;
+    const existingLocalLoad = inFlightLoads.get(localInFlightKey);
+    if (existingLocalLoad) return existingLocalLoad as Promise<T>;
+    const localLoad = loader()
+      .then((value) => {
+        if (
+          !invalidatedInFlightLoads.has(localInFlightKey) &&
+          !localBypassActive(organizationId) &&
+          (localGenerationByOrg.get(organizationId) ?? 0) === localGen &&
+          (options.isCacheable?.(value) ?? true)
+        ) {
+          if (localFallbackCache.size >= LOCAL_CACHE_MAX_ENTRIES) {
+            localFallbackCache.clear();
+          }
+          localFallbackCache.set(localKey, {
+            generation: localGen,
+            expiresAt: Date.now() + LOCAL_CACHE_TTL_MS,
+            value,
+          });
+        }
+        return value;
+      })
+      .finally(() => {
+        inFlightLoads.delete(localInFlightKey);
+        invalidatedInFlightLoads.delete(localInFlightKey);
+      });
+    inFlightLoads.set(localInFlightKey, localLoad);
+    return localLoad;
+  }
   if (localBypassActive(organizationId)) return loader();
   const client = readyClient();
   if (!client) return loader();
@@ -257,7 +303,12 @@ export async function invalidateDashboardCache(organizationId: string) {
     }
   }
   if (!redisClient) {
-    bypassLocally(organizationId);
+    localGenerationByOrg.set(organizationId, (localGenerationByOrg.get(organizationId) ?? 0) + 1);
+    for (const cacheKey of localFallbackCache.keys()) {
+      if (cacheKey.startsWith(tenantKeyPrefix)) {
+        localFallbackCache.delete(cacheKey);
+      }
+    }
     return;
   }
   const invalidationVersion = (pendingInvalidations.get(organizationId) ?? 0) + 1;
@@ -301,6 +352,8 @@ export async function closeDashboardCache() {
   pendingInvalidationRetryTimer = undefined;
   for (const timer of bypassTimersByOrganization.values()) clearTimeout(timer);
   bypassTimersByOrganization.clear();
+  localFallbackCache.clear();
+  localGenerationByOrg.clear();
   if (!redisClient?.isOpen) return;
   try {
     await redisClient.close();

@@ -22,6 +22,32 @@ const authOrganizationProjection = "_id name slug lifecycleStatus businessDetail
 const authMembershipProjection = "_id role";
 const authSessionProjection = "_id tokenId lastSeenAt mfaVerifiedAt";
 const ADMIN_MFA_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+const AUTH_CONTEXT_CACHE_TTL_MS = 5_000;
+const MAX_AUTH_CONTEXT_CACHE = 2000;
+
+type CachedJwtAuthContext = {
+  expiresAt: number;
+  user: PublicUser;
+  platformRole: "user" | "support" | "super_admin";
+  organization: NonNullable<AuthenticatedRequest["organization"]>;
+  sessionId?: string;
+  mfaVerifiedAt?: Date;
+};
+
+const jwtAuthContextCache = new Map<string, CachedJwtAuthContext>();
+
+export function invalidateAuthContextCache(userId?: string) {
+  if (!userId) {
+    jwtAuthContextCache.clear();
+    return;
+  }
+  const prefix = `${userId}:`;
+  for (const key of jwtAuthContextCache.keys()) {
+    if (key.startsWith(prefix)) {
+      jwtAuthContextCache.delete(key);
+    }
+  }
+}
 
 export type AuthenticatedRequest = Request & {
   user?: PublicUser;
@@ -183,6 +209,22 @@ export async function requireAuth(
 
     const payload = verifyAuthToken(token);
     const requestedOrgId = payload.orgId;
+    const authCacheKey = `${payload.sub}:${payload.sid ?? ""}:${requestedOrgId ?? ""}:${whiteLabel?.accountId ?? ""}`;
+    const bypassAuthCache = request.originalUrl.startsWith("/api/auth/") || request.originalUrl.startsWith("/api/platform");
+    if (!bypassAuthCache) {
+      const cachedContext = jwtAuthContextCache.get(authCacheKey);
+      if (cachedContext && cachedContext.expiresAt > Date.now()) {
+        request.user = cachedContext.user;
+        request.platformRole = cachedContext.platformRole;
+        request.organization = cachedContext.organization;
+        request.sessionId = cachedContext.sessionId;
+        request.mfaVerifiedAt = cachedContext.mfaVerifiedAt;
+        assertBusinessDetailsComplete(request);
+        next();
+        return;
+      }
+    }
+
     const [user, session, requestedMembership, requestedOrganization] = await Promise.all([
       UserModel.findById(payload.sub).select(authUserProjection),
       payload.sid
@@ -191,14 +233,15 @@ export async function requireAuth(
             userId: payload.sub,
             revokedAt: { $exists: false },
             expiresAt: { $gt: new Date() },
-          }).select(authSessionProjection)
+          }).select(authSessionProjection).lean()
         : Promise.resolve(null),
       requestedOrgId
         ? OrganizationMemberModel.findOne({ userId: payload.sub, orgId: requestedOrgId })
           .select(authMembershipProjection)
+          .lean()
         : Promise.resolve(null),
       requestedOrgId
-        ? OrganizationModel.findById(requestedOrgId).select(authOrganizationProjection)
+        ? OrganizationModel.findById(requestedOrgId).select(authOrganizationProjection).lean()
         : Promise.resolve(null),
     ]);
 
@@ -209,7 +252,7 @@ export async function requireAuth(
       if (!session) throw new HttpError(401, "This session has expired or was revoked.");
       request.sessionId = session.tokenId;
       request.mfaVerifiedAt = session.mfaVerifiedAt ?? undefined;
-      const lastSeenAt = session.lastSeenAt?.getTime() ?? 0;
+      const lastSeenAt = session.lastSeenAt ? new Date(session.lastSeenAt).getTime() : 0;
       if (Date.now() - lastSeenAt > 5 * 60 * 1000) {
         void AuthSessionModel.updateOne(
           { _id: session._id, lastSeenAt: { $lt: new Date(Date.now() - 5 * 60 * 1000) } },
@@ -236,6 +279,19 @@ export async function requireAuth(
     request.user = toPublicUser(user);
     request.platformRole = effectivePlatformRole(request.user);
     request.organization = requestOrganization(organization, membership.role);
+    if (!bypassAuthCache) {
+      if (jwtAuthContextCache.size >= MAX_AUTH_CONTEXT_CACHE) {
+        jwtAuthContextCache.clear();
+      }
+      jwtAuthContextCache.set(authCacheKey, {
+        expiresAt: Date.now() + AUTH_CONTEXT_CACHE_TTL_MS,
+        user: request.user,
+        platformRole: request.platformRole,
+        organization: request.organization,
+        sessionId: request.sessionId,
+        mfaVerifiedAt: request.mfaVerifiedAt,
+      });
+    }
     assertBusinessDetailsComplete(request);
     next();
   } catch (error) {
