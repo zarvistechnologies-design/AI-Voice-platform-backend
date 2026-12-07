@@ -36,10 +36,32 @@ export async function analyticsOverview(request: AuthenticatedRequest, response:
     match.agentId = new Types.ObjectId(request.query.agentId);
   }
 
-  const [summaryRows, timeSeries, statusBreakdown, directionBreakdown, agentPerformance, providerUsage] =
-    await Promise.all([
-      CallDetailRecordModel.aggregate([
-        { $match: match },
+  // A single indexed scan feeds every aggregation branch.
+  const [facets] = await CallDetailRecordModel.aggregate([
+    { $match: match },
+    { $project: {
+      agentId: 1,
+      createdAt: 1,
+      status: 1,
+      direction: 1,
+      durationSeconds: 1,
+      avgResponseLatencyMs: 1,
+      llmTokens: 1,
+      sttSeconds: 1,
+      ttsCharacters: 1,
+      llmProvider: 1,
+      sttProvider: 1,
+      ttsProvider: 1,
+      sentimentLabel: 1,
+      "costBreakdown.total": 1,
+      "costBreakdown.llm": 1,
+      "costBreakdown.stt": 1,
+      "costBreakdown.tts": 1,
+      "costBreakdown.telephony": 1,
+      "costBreakdown.platformFee": 1,
+    } },
+    { $facet: {
+      summaryRows: [
         {
           $group: {
             _id: null,
@@ -54,33 +76,61 @@ export async function analyticsOverview(request: AuthenticatedRequest, response:
             sttSeconds: { $sum: "$sttSeconds" },
             ttsCharacters: { $sum: "$ttsCharacters" },
             totalCost: { $sum: "$costBreakdown.total" },
+            llmCost: { $sum: "$costBreakdown.llm" },
+            sttCost: { $sum: "$costBreakdown.stt" },
+            ttsCost: { $sum: "$costBreakdown.tts" },
+            telephonyCost: { $sum: "$costBreakdown.telephony" },
+            platformCost: { $sum: "$costBreakdown.platformFee" },
           },
         },
-      ]),
-      CallDetailRecordModel.aggregate([
-        { $match: match },
+      ],
+      timeSeries: [
         {
           $group: {
             _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
             calls: { $sum: 1 },
             completed: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
             durationSeconds: { $sum: "$durationSeconds" },
+            cost: { $sum: "$costBreakdown.total" },
           },
         },
         { $sort: { _id: 1 } },
-      ]),
-      CallDetailRecordModel.aggregate([
-        { $match: match },
+      ],
+      statusBreakdown: [
         { $group: { _id: "$status", value: { $sum: 1 } } },
         { $sort: { value: -1 } },
-      ]),
-      CallDetailRecordModel.aggregate([
-        { $match: match },
+      ],
+      directionBreakdown: [
         { $group: { _id: "$direction", value: { $sum: 1 } } },
         { $sort: { value: -1 } },
-      ]),
-      CallDetailRecordModel.aggregate([
-        { $match: match },
+      ],
+      sentimentBreakdown: [
+        { $match: { sentimentLabel: { $in: ["positive", "neutral", "negative"] } } },
+        { $group: { _id: "$sentimentLabel", value: { $sum: 1 } } },
+      ],
+      hourlyActivity: [
+        { $group: {
+          _id: { $hour: "$createdAt" },
+          calls: { $sum: 1 },
+          completed: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
+        } },
+      ],
+      durationBreakdown: [
+        { $group: {
+          _id: { $switch: {
+            branches: [
+              { case: { $lt: ["$durationSeconds", 30] }, then: "Under 30s" },
+              { case: { $lt: ["$durationSeconds", 60] }, then: "30–60s" },
+              { case: { $lt: ["$durationSeconds", 180] }, then: "1–3m" },
+              { case: { $lt: ["$durationSeconds", 300] }, then: "3–5m" },
+              { case: { $lt: ["$durationSeconds", 900] }, then: "5–15m" },
+            ],
+            default: "15m+",
+          } },
+          value: { $sum: 1 },
+        } },
+      ],
+      agentPerformance: [
         {
           $group: {
             _id: "$agentId",
@@ -112,9 +162,8 @@ export async function analyticsOverview(request: AuthenticatedRequest, response:
             averageLatencyMs: { $round: [{ $ifNull: ["$averageLatencyMs", 0] }, 0] },
           },
         },
-      ]),
-      CallDetailRecordModel.aggregate([
-        { $match: match },
+      ],
+      providerUsage: [
         {
           $group: {
             _id: {
@@ -129,8 +178,13 @@ export async function analyticsOverview(request: AuthenticatedRequest, response:
           },
         },
         { $sort: { calls: -1 } },
-      ]),
-    ]);
+      ],
+    } },
+  ]);
+  const { summaryRows, timeSeries, statusBreakdown, directionBreakdown, sentimentBreakdown, hourlyActivity, durationBreakdown, agentPerformance, providerUsage } = facets;
+  const hourly = new Map<number, { calls: number; completed: number }>(
+    hourlyActivity.map((row: { _id: number; calls: number; completed: number }) => [row._id, row]),
+  );
 
   const raw = summaryRows[0] ?? {};
   const totalCalls = raw.totalCalls ?? 0;
@@ -149,11 +203,25 @@ export async function analyticsOverview(request: AuthenticatedRequest, response:
       sttSeconds: Math.round((raw.sttSeconds ?? 0) * 100) / 100,
       ttsCharacters: raw.ttsCharacters ?? 0,
       totalCost: raw.totalCost ?? 0,
+      costBreakdown: {
+        llm: raw.llmCost ?? 0,
+        stt: raw.sttCost ?? 0,
+        tts: raw.ttsCost ?? 0,
+        telephony: raw.telephonyCost ?? 0,
+        platform: raw.platformCost ?? 0,
+      },
     },
-    timeSeries: timeSeries.map((item) => ({ date: item._id, calls: item.calls, completed: item.completed, durationSeconds: item.durationSeconds })),
-    statusBreakdown: statusBreakdown.map((item) => ({ label: item._id, value: item.value })),
-    directionBreakdown: directionBreakdown.map((item) => ({ label: item._id, value: item.value })),
+    timeSeries: timeSeries.map((item: { _id: string; calls: number; completed: number; durationSeconds: number; cost: number }) => ({ date: item._id, calls: item.calls, completed: item.completed, durationSeconds: item.durationSeconds, cost: item.cost })),
+    statusBreakdown: statusBreakdown.map((item: { _id: string; value: number }) => ({ label: item._id, value: item.value })),
+    directionBreakdown: directionBreakdown.map((item: { _id: string; value: number }) => ({ label: item._id, value: item.value })),
+    sentimentBreakdown: sentimentBreakdown.map((item: { _id: string; value: number }) => ({ label: item._id, value: item.value })),
+    hourlyActivity: Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      calls: hourly.get(hour)?.calls ?? 0,
+      completed: hourly.get(hour)?.completed ?? 0,
+    })),
+    durationBreakdown: durationBreakdown.map((item: { _id: string; value: number }) => ({ label: item._id, value: item.value })),
     agentPerformance,
-    providerUsage: providerUsage.map((item) => ({ providers: item._id, calls: item.calls, llmTokens: item.llmTokens, sttSeconds: item.sttSeconds, ttsCharacters: item.ttsCharacters })),
+    providerUsage: providerUsage.map((item: { _id: { llm: string; stt: string; tts: string }; calls: number; llmTokens: number; sttSeconds: number; ttsCharacters: number }) => ({ providers: item._id, calls: item.calls, llmTokens: item.llmTokens, sttSeconds: item.sttSeconds, ttsCharacters: item.ttsCharacters })),
   });
 }
