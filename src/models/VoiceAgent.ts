@@ -147,7 +147,7 @@ const voiceAgentSchema = new Schema(
       voicemailAction: {
         type: String,
         enum: ["leave-message", "hangup"],
-        default: "leave-message",
+        default: "hangup",
       },
       dtmfDial: { type: Boolean, default: false },
       dtmfSequence: { type: String, trim: true, maxlength: 80, default: "" },

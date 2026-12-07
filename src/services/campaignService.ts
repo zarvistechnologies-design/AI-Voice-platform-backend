@@ -187,7 +187,7 @@ async function reconcileCampaignLeads(campaign: CampaignDocument) {
       { campaignLeadId: { $in: leads.map((lead) => lead._id) } },
     ],
   })
-    .select("_id campaignLeadId status errorMessage endReason tags structuredOutput updatedAt createdAt outboundSetupPending outboundSetupStage")
+    .select("_id campaignLeadId status errorMessage endReason tags voicemailDetected structuredOutput updatedAt createdAt outboundSetupPending outboundSetupStage")
     .sort({ createdAt: -1 });
   const callsById = new Map(calls.map((call) => [call.id, call]));
   const callsByLeadId = new Map<string, (typeof calls)[number]>();
@@ -233,6 +233,18 @@ async function reconcileCampaignLeads(campaign: CampaignDocument) {
       );
       if (linked.matchedCount === 1) lead.callId = call._id;
     }
+    if (
+      call?.status === "failed" ||
+      call?.status === "cancelled" ||
+      (call?.status === "completed" && call?.voicemailDetected)
+    ) {
+      await markLeadFailure(
+        campaign,
+        lead,
+        call.errorMessage || (call.voicemailDetected ? "Voicemail detected; call disconnected." : call.endReason || `Call ${call.status}.`),
+      );
+      continue;
+    }
     if (call?.status === "completed") {
       if (callIndicatesOptOut(call)) {
         const leadRecord = await CampaignLeadModel.findById(lead._id).select("phone");
@@ -259,10 +271,6 @@ async function reconcileCampaignLeads(campaign: CampaignDocument) {
       if (completed.matchedCount === 1) {
         await AgentCampaignSlotModel.deleteOne({ campaignLeadId: lead._id });
       }
-      continue;
-    }
-    if (call?.status === "failed" || call?.status === "cancelled") {
-      await markLeadFailure(campaign, lead, call.errorMessage || call.endReason || `Call ${call.status}.`);
       continue;
     }
     if (call && openCallStatuses.includes(call.status) && Date.now() - call.updatedAt.getTime() > 3 * 60 * 60 * 1000) {

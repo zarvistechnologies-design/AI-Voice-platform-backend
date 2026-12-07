@@ -58,15 +58,22 @@ import {
   completeCall,
   ensureCallRecordForRoom,
   failCall,
+  failCallAsVoicemail,
   getPreviousCallerContext,
   markCallActive,
   markDoNotCallDetected,
-  markVoicemailDetected,
   markCallRuntimeInputsClosed,
   recordCallbackRequest,
   recordCallLatency,
   recordCallUsage,
 } from "./services/callRecordService.js";
+import {
+  classifyVoicemailWithLlm,
+  detectDeterministicVoicemailTranscript,
+  resolveOutboundVoicemailPolicy,
+  shouldRunLlmVoicemailCheck,
+  type OutboundVoicemailPolicy,
+} from "./services/voicemailPolicy.js";
 import {
   agentErrorDisposition,
   serializeAgentError,
@@ -452,7 +459,7 @@ const defaultRuntime: AgentRuntime = {
     autoFillResponses: true,
     agentCanTerminate: true,
     voicemailHandling: true,
-    voicemailAction: "leave-message",
+    voicemailAction: "hangup",
     dtmfDial: false,
     dtmfSequence: "",
     endpointingMode: "fast",
@@ -1445,7 +1452,13 @@ function buildRuntimeInstructions(runtime: AgentRuntime, roomName = "") {
     runtime.behavior.autoFillResponses
       ? "- When the caller gives partial information, infer obvious context but confirm important details before acting."
       : "- Do not infer missing caller details; ask for the exact information you need.",
-    runtime.behavior.voicemailHandling && runtime.callDirection === "outbound"
+    resolveOutboundVoicemailPolicy({
+      callDirection: runtime.callDirection,
+      voicemailHandling: runtime.behavior.voicemailHandling,
+      voicemailAction: runtime.behavior.voicemailAction,
+      voicemailMessage: runtime.behavior.voicemailMessage,
+      metadata: runtime.metadata,
+    }).enabled
       ? "- If you hear voicemail, an answering machine, or a mailbox greeting, call the voicemail_detected tool immediately."
       : "",
     runtime.callSettings.doNotCallDetection
@@ -1474,7 +1487,13 @@ function buildRealtimeInstructions(runtime: AgentRuntime, roomName = "") {
     `Call context: today is ${variables.CurrentDate} / ${variables.CurrentISODate} (${variables.CurrentDay}); tomorrow is ${variables.TomorrowDate} / ${variables.TomorrowISODate} (${variables.TomorrowDay}); the day after tomorrow is ${variables.DayAfterTomorrowDate} / ${variables.DayAfterTomorrowISODate} (${variables.DayAfterTomorrowDay}); current time is ${variables.CurrentTime} ${variables.Timezone}.`,
     ...relativeAppointmentDateRules(variables),
     "Keep spoken replies concise and ask one question at a time.",
-    runtime.behavior.voicemailHandling && runtime.callDirection === "outbound"
+    resolveOutboundVoicemailPolicy({
+      callDirection: runtime.callDirection,
+      voicemailHandling: runtime.behavior.voicemailHandling,
+      voicemailAction: runtime.behavior.voicemailAction,
+      voicemailMessage: runtime.behavior.voicemailMessage,
+      metadata: runtime.metadata,
+    }).enabled
       ? "If you detect voicemail, call the voicemail_detected tool immediately."
       : "",
     runtime.callSettings.doNotCallDetection
@@ -1510,6 +1529,7 @@ class Assistant extends voice.Agent {
     private readonly runtime: AgentRuntime,
     private readonly roomName: string,
     tools: AgentTools,
+    private readonly voicemailState: VoicemailState,
     private readonly beforeGreeting?: (session: voice.AgentSession) => Promise<boolean>,
   ) {
     super({ instructions, tools });
@@ -1655,6 +1675,7 @@ class Assistant extends voice.Agent {
       return;
     }
     syncRuntimeVariablesFromParticipant(this.runtime, participant);
+    this.voicemailState.callerReadyAt = Date.now();
     if (this.runtime.callDirection === "outbound") {
       await markCallActive(this.roomName);
     }
@@ -1672,6 +1693,7 @@ class Assistant extends voice.Agent {
       });
     }
     if (this.beforeGreeting && !(await this.beforeGreeting(this.session))) return;
+    if (this.voicemailState.handled) return;
     if (this.firstMessageMode === "user-speaks-first") return;
     console.log(JSON.stringify({
       event: "agent-caller-ready",
@@ -1798,8 +1820,42 @@ class Assistant extends voice.Agent {
   }
 
   override async onUserTurnCompleted(chatCtx: llm.ChatContext, newMessage: llm.ChatMessage) {
+    if (this.voicemailState.handled) {
+      throw new voice.StopResponse();
+    }
     const query = newMessage.textContent?.trim() ?? "";
     if (!query) return;
+
+    if (this.voicemailState.policy.enabled && this.voicemailState.inEarlyWindow()) {
+      this.voicemailState.callerTurnCount += 1;
+      this.voicemailState.recordTranscript(query, true);
+      const accumulated = this.voicemailState.accumulatedTranscript();
+      const deterministicQuery = detectDeterministicVoicemailTranscript(query);
+      const deterministic = deterministicQuery.matched
+        ? deterministicQuery
+        : detectDeterministicVoicemailTranscript(accumulated);
+      if (deterministic.matched) {
+        void this.voicemailState.triggerHangup(deterministic.reason);
+        throw new voice.StopResponse();
+      }
+      const elapsed = this.voicemailState.elapsedSinceCallerReadyMs();
+      if (shouldRunLlmVoicemailCheck(accumulated, this.voicemailState.callerTurnCount, elapsed)) {
+        const prediction = await classifyVoicemailWithLlm(
+          this.voicemailState.classifierLlm,
+          accumulated,
+          1200,
+        );
+        if (this.voicemailState.handled) {
+          throw new voice.StopResponse();
+        }
+        if (prediction.isMachine) {
+          void this.voicemailState.triggerHangup(
+            `llm_turn:${prediction.category}:${prediction.reason}`,
+          );
+          throw new voice.StopResponse();
+        }
+      }
+    }
 
     if (
       this.runtime.pipelineMode === "pipeline" &&
@@ -2946,7 +3002,12 @@ function createPipelineSession(
   });
 }
 
-function attachCallTracking(session: voice.AgentSession, runtime: AgentRuntime, roomName: string) {
+function attachCallTracking(
+  session: voice.AgentSession,
+  runtime: AgentRuntime,
+  roomName: string,
+  voicemailState: VoicemailState,
+) {
   let pendingUserTurnEndedAt: number | null = null;
   let pendingAgentStartedSpeakingAt: number | null = null;
   let pipelineEouReady = false;
@@ -3094,6 +3155,24 @@ function attachCallTracking(session: voice.AgentSession, runtime: AgentRuntime, 
     const transcript = event.transcript.trim();
     if (transcript) resetIdleTimer();
     if (
+      transcript &&
+      voicemailState.policy.enabled &&
+      !voicemailState.handled &&
+      voicemailState.callerReadyAt !== null &&
+      voicemailState.inEarlyWindow()
+    ) {
+      voicemailState.recordTranscript(transcript, event.isFinal);
+      const accumulated = voicemailState.accumulatedTranscript();
+      const directMatch = detectDeterministicVoicemailTranscript(transcript);
+      const match = directMatch.matched
+        ? directMatch
+        : detectDeterministicVoicemailTranscript(accumulated);
+      if (match.matched) {
+        void voicemailState.triggerHangup(match.reason);
+        return;
+      }
+    }
+    if (
       runtime.callSettings.doNotCallDetection &&
       event.isFinal &&
       transcript &&
@@ -3215,7 +3294,37 @@ function attachCallTracking(session: voice.AgentSession, runtime: AgentRuntime, 
     const text = event.item.textContent?.trim();
     if (!text || !["user", "assistant", "system", "developer"].includes(event.item.role)) return;
     if (event.item.role === "assistant") lastAssistantMessage = text;
-    if (event.item.role === "user") sendRequestedWhatsAppDetails(text);
+    if (event.item.role === "user") {
+      sendRequestedWhatsAppDetails(text);
+      if (
+        voicemailState.policy.enabled &&
+        !voicemailState.handled &&
+        voicemailState.callerReadyAt !== null &&
+        voicemailState.inEarlyWindow()
+      ) {
+        voicemailState.recordTranscript(text, true);
+        const accumulated = voicemailState.accumulatedTranscript();
+        const directMatch = detectDeterministicVoicemailTranscript(text);
+        const match = directMatch.matched
+          ? directMatch
+          : detectDeterministicVoicemailTranscript(accumulated);
+        if (match.matched) {
+          void voicemailState.triggerHangup(match.reason);
+        } else if (runtime.pipelineMode === "realtime") {
+          voicemailState.callerTurnCount += 1;
+          const elapsed = voicemailState.elapsedSinceCallerReadyMs();
+          if (shouldRunLlmVoicemailCheck(accumulated, voicemailState.callerTurnCount, elapsed)) {
+            void classifyVoicemailWithLlm(voicemailState.classifierLlm, accumulated, 1500).then((prediction) => {
+              if (prediction.isMachine && !voicemailState.handled) {
+                void voicemailState.triggerHangup(
+                  `llm_realtime:${prediction.category}:${prediction.reason}`,
+                );
+              }
+            });
+          }
+        }
+      }
+    }
     const write = appendTranscriptItem({
       roomName,
       itemId: event.item.id,
@@ -3266,16 +3375,19 @@ function attachCallTracking(session: voice.AgentSession, runtime: AgentRuntime, 
     session.on(voice.AgentSessionEventTypes.Close, (event) => {
       if (idleTimer) clearTimeout(idleTimer);
       if (fillerTimer) clearTimeout(fillerTimer);
-      const write = shouldFailCallFromSessionClose(event.error)
-        ? failCall(roomName, event.error).then(() => undefined)
-        : completeCall(roomName, event.reason).then(() => undefined);
+      const voicemailClosed = event.reason === "voicemail_detected" || voicemailState.handled;
+      const write = voicemailClosed
+        ? failCallAsVoicemail(roomName, voicemailState.reason).then(() => undefined)
+        : shouldFailCallFromSessionClose(event.error)
+          ? failCall(roomName, event.error).then(() => undefined)
+          : completeCall(roomName, event.reason).then(() => undefined);
       pendingWrites.add(write);
       void write.finally(() => pendingWrites.delete(write));
       const postCallTools = runPostCallTools(
         runtime,
         roomName,
         String(event.reason ?? (event.error ? JSON.stringify(serializeAgentError(event.error)) : "call_closed")),
-        Boolean(event.error),
+        Boolean(event.error) || voicemailClosed,
       ).then(() => undefined);
       pendingWrites.add(postCallTools);
       void postCallTools.finally(() => pendingWrites.delete(postCallTools));
@@ -3593,7 +3705,22 @@ function toolLogArgs(args: Record<string, unknown>) {
   );
 }
 
-type VoicemailState = { handled: boolean };
+type VoicemailState = {
+  handled: boolean;
+  reason: string;
+  policy: OutboundVoicemailPolicy;
+  callerReadyAt: number | null;
+  callerTurnCount: number;
+  earlyTranscriptParts: string[];
+  latestInterimTranscript: string;
+  classifierLlm: llm.LLM | null;
+  recordTranscript: (text: string, isFinal: boolean) => void;
+  accumulatedTranscript: () => string;
+  elapsedSinceCallerReadyMs: () => number;
+  inEarlyWindow: () => boolean;
+  triggerHangup: (reason: string) => Promise<void>;
+  abortPreGreeting?: () => void;
+};
 type TransferState = { transferred: boolean };
 
 function webhookContext(runtime: AgentRuntime, roomName: string) {
@@ -3744,54 +3871,340 @@ async function runPostCallTools(runtime: AgentRuntime, roomName: string, reason:
   );
 }
 
+function createVoicemailClassifierLlm(session: voice.AgentSession): {
+  llm: llm.LLM | null;
+  owned: boolean;
+} {
+  if (env.googleApiKey) {
+    return {
+      llm: new google.LLM({
+        apiKey: env.googleApiKey,
+        model: "gemini-2.5-flash-lite",
+        temperature: 0,
+        maxOutputTokens: 128,
+      }),
+      owned: true,
+    };
+  }
+  if (env.openaiApiKey) {
+    return {
+      llm: new openai.LLM({
+        apiKey: env.openaiApiKey,
+        baseURL: env.openaiBaseUrl,
+        model: "gpt-4.1-mini",
+        temperature: 0,
+        maxCompletionTokens: 128,
+      }),
+      owned: true,
+    };
+  }
+  if (session.llm instanceof llm.LLM) {
+    return { llm: session.llm, owned: false };
+  }
+  return { llm: null, owned: false };
+}
+
+function createVoicemailStt(runtime: AgentRuntime, vad?: VAD): stt.STT | null {
+  const languagePolicy = runtimeSttLanguagePolicy(runtime);
+  if (env.deepgramApiKey) {
+    const language = languagePolicy.autoDetect ? "multi" : deepgramLanguageCode(languagePolicy.selectedLanguage);
+    return new deepgram.STT({
+      apiKey: env.deepgramApiKey,
+      model: "nova-3",
+      language,
+      detectLanguage: languagePolicy.autoDetect,
+      interimResults: true,
+      endpointing: 250,
+    });
+  }
+  if (env.openaiApiKey) {
+    return new openai.STT({
+      apiKey: env.openaiApiKey,
+      model: "gpt-4o-mini-transcribe",
+      useRealtime: true,
+      vad,
+    });
+  }
+  if (env.sarvamApiKey) {
+    return new sarvam.STT({
+      apiKey: env.sarvamApiKey,
+      model: "saaras:v3",
+      languageCode: "unknown",
+      mode: "transcribe",
+      highVadSensitivity: true,
+    });
+  }
+  return null;
+}
+
+async function detectRealtimePreGreetingVoicemail(
+  session: voice.AgentSession,
+  runtime: AgentRuntime,
+  roomName: string,
+  state: VoicemailState,
+  vad?: VAD,
+) {
+  const amdStt = createVoicemailStt(runtime, vad);
+  if (!amdStt) {
+    console.warn(JSON.stringify({
+      event: "realtime-voicemail-precheck-skipped-no-stt",
+      room: roomName,
+    }));
+    return true;
+  }
+
+  let audioStream: ReturnType<NonNullable<voice.AgentSession["_subscribeAudioStream"]>> | undefined;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    audioStream = session._subscribeAudioStream?.();
+    if (audioStream || state.handled) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (!audioStream || state.handled) {
+    await amdStt.close().catch(() => undefined);
+    return !state.handled;
+  }
+
+  let settled = false;
+  let paused = false;
+  const finalParts: string[] = [];
+  let noSpeechTimer: ReturnType<typeof setTimeout> | null = null;
+  let detectionTimer: ReturnType<typeof setTimeout> | null = null;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  const sttStream = amdStt.stream();
+  const reader = audioStream.getReader();
+
+  try {
+    session.pauseReplyAuthorization();
+    paused = true;
+  } catch {
+    paused = false;
+  }
+
+  const cleanup = async () => {
+    if (noSpeechTimer) clearTimeout(noSpeechTimer);
+    if (detectionTimer) clearTimeout(detectionTimer);
+    if (settleTimer) clearTimeout(settleTimer);
+    state.abortPreGreeting = undefined;
+    await reader.cancel().catch(() => undefined);
+    try {
+      sttStream.close();
+    } catch {
+      // ignore
+    }
+    await amdStt.close().catch(() => undefined);
+    if (paused) {
+      paused = false;
+      try {
+        session.resumeReplyAuthorization();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  return new Promise<boolean>((resolve) => {
+    const finish = (allowGreeting: boolean, detail: string) => {
+      if (settled) return;
+      settled = true;
+      console.log(JSON.stringify({
+        event: "realtime-voicemail-precheck",
+        room: roomName,
+        allowGreeting,
+        detail,
+        transcript: finalParts.join(" ").slice(0, 240),
+      }));
+      void cleanup().finally(() => resolve(allowGreeting));
+    };
+
+    state.abortPreGreeting = () => finish(false, "aborted_voicemail_handled");
+    noSpeechTimer = setTimeout(() => finish(true, "no_speech_timeout"), 4000);
+    detectionTimer = setTimeout(() => finish(true, "detection_timeout"), 12000);
+
+    const evaluateAccumulated = async (isFinal: boolean) => {
+      if (settled || state.handled) return;
+      const accumulated = finalParts.join(" ").trim();
+      if (!accumulated) return;
+      const words = accumulated.split(/\s+/).filter(Boolean).length;
+      if (words <= 3 && accumulated.length < 20) {
+        if (isFinal) {
+          if (settleTimer) clearTimeout(settleTimer);
+          settleTimer = setTimeout(async () => {
+            if (settled || state.handled) return;
+            const check = await classifyVoicemailWithLlm(state.classifierLlm, accumulated, 1000);
+            if (check.isMachine) {
+              await state.triggerHangup(`realtime_precheck:${check.category}:${check.reason}`);
+              finish(false, `llm_${check.category}`);
+              return;
+            }
+            finish(true, `short_speech_${check.category}`);
+          }, 650);
+        }
+        return;
+      }
+
+      const check = await classifyVoicemailWithLlm(state.classifierLlm, accumulated, 1200);
+      if (settled || state.handled) return;
+      if (check.isMachine) {
+        await state.triggerHangup(`realtime_precheck:${check.category}:${check.reason}`);
+        finish(false, `llm_${check.category}`);
+        return;
+      }
+      if (check.category === "human") {
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => finish(true, "llm_human"), 500);
+        return;
+      }
+      if (settleTimer) clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => finish(true, "llm_uncertain_release"), 1200);
+    };
+
+    void (async () => {
+      try {
+        while (!settled && !state.handled) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          sttStream.pushFrame(value);
+        }
+      } catch {
+        // stream closed
+      } finally {
+        try {
+          sttStream.endInput();
+        } catch {
+          // ignore
+        }
+      }
+    })();
+
+    void (async () => {
+      try {
+        for await (const event of sttStream) {
+          if (settled || state.handled) break;
+          const text = event.alternatives?.[0]?.text?.trim() ?? "";
+          if (!text) continue;
+          if (noSpeechTimer) {
+            clearTimeout(noSpeechTimer);
+            noSpeechTimer = null;
+          }
+          if (settleTimer) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+          const isFinal = event.type === stt.SpeechEventType.FINAL_TRANSCRIPT;
+          state.recordTranscript(text, isFinal);
+          const directMatch = detectDeterministicVoicemailTranscript(text);
+          const accumulatedMatch = directMatch.matched
+            ? directMatch
+            : detectDeterministicVoicemailTranscript(state.accumulatedTranscript());
+          if (accumulatedMatch.matched) {
+            await state.triggerHangup(accumulatedMatch.reason);
+            finish(false, accumulatedMatch.reason);
+            return;
+          }
+          if (isFinal) {
+            finalParts.push(text);
+            void evaluateAccumulated(true);
+          }
+        }
+      } catch {
+        finish(true, "stt_stream_error");
+      }
+    })();
+  });
+}
+
 async function detectAnsweringMachine(
   session: voice.AgentSession,
   runtime: AgentRuntime,
   roomName: string,
   state: VoicemailState,
+  vad?: VAD,
 ) {
-  let amd: voice.AMD | null = null;
-  try {
-    amd = new voice.AMD(session, {
-      participantIdentity: runtime.callerParticipantIdentity || undefined,
-      interruptOnMachine: true,
-      waitUntilFinished: true,
-      noSpeechTimeoutMs: 8000,
-      detectionTimeoutMs: 30000,
-    });
-    const prediction = await amd.execute();
-    console.log(JSON.stringify({
-      event: "answering-machine-detection",
-      room: roomName,
-      category: prediction.category,
-      isMachine: prediction.isMachine,
-      reason: prediction.reason,
-      speechDurationMs: prediction.speechDurationMs,
-      delayMs: prediction.delayMs,
-    }));
-    if (!prediction.isMachine) return true;
-    if (state.handled) return false;
-
-    state.handled = true;
-    await markVoicemailDetected(roomName);
-    if (runtime.behavior.voicemailAction === "leave-message" && runtime.behavior.voicemailMessage) {
-      await session.say(runtime.behavior.voicemailMessage, {
-        allowInterruptions: false,
-        addToChatCtx: true,
-      });
-    }
-    session.shutdown({ reason: "voicemail_detected" });
-    return false;
-  } catch (error) {
-    console.error(JSON.stringify({
-      event: "answering-machine-detection-failed",
-      room: roomName,
-      error: error instanceof Error ? error.message : String(error),
-    }));
-    return true;
-  } finally {
-    if (amd) await amd.aclose().catch(() => undefined);
+  if (state.handled) return false;
+  if (runtime.pipelineMode === "realtime") {
+    return detectRealtimePreGreetingVoicemail(session, runtime, roomName, state, vad);
   }
+
+  let amd: voice.AMD | null = null;
+  let settled = false;
+  const closeAmd = () => {
+    if (amd) {
+      const target = amd;
+      amd = null;
+      void target.aclose().catch(() => undefined);
+    }
+  };
+
+  return new Promise<boolean>((resolve) => {
+    const finish = (allowGreeting: boolean) => {
+      if (settled) return;
+      settled = true;
+      state.abortPreGreeting = undefined;
+      closeAmd();
+      resolve(allowGreeting);
+    };
+
+    state.abortPreGreeting = () => finish(false);
+
+    if (!state.classifierLlm) {
+      console.warn(JSON.stringify({
+        event: "answering-machine-detection-skipped-no-llm",
+        room: roomName,
+      }));
+      finish(true);
+      return;
+    }
+
+    try {
+      amd = new voice.AMD(session, {
+        participantIdentity: runtime.callerParticipantIdentity || undefined,
+        llm: state.classifierLlm,
+        interruptOnMachine: true,
+        waitUntilFinished: true,
+        humanSpeechThresholdMs: 1400,
+        humanSilenceThresholdMs: 750,
+        machineSilenceThresholdMs: 1200,
+        noSpeechTimeoutMs: 4500,
+        detectionTimeoutMs: 15000,
+        suppressCompatibilityWarning: true,
+      });
+      void amd.execute().then(async (prediction) => {
+        if (settled) return;
+        console.log(JSON.stringify({
+          event: "answering-machine-detection",
+          room: roomName,
+          category: prediction.category,
+          isMachine: prediction.isMachine,
+          reason: prediction.reason,
+          speechDurationMs: prediction.speechDurationMs,
+          delayMs: prediction.delayMs,
+        }));
+        if (!prediction.isMachine) {
+          finish(!state.handled);
+          return;
+        }
+        await state.triggerHangup(`amd:${prediction.category}:${prediction.reason}`);
+        finish(false);
+      }).catch((error) => {
+        if (settled) return;
+        if (!state.handled) {
+          console.error(JSON.stringify({
+            event: "answering-machine-detection-failed",
+            room: roomName,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        }
+        finish(!state.handled);
+      });
+    } catch (error) {
+      console.error(JSON.stringify({
+        event: "answering-machine-detection-init-failed",
+        room: roomName,
+        error: error instanceof Error ? error.message : String(error),
+      }));
+      finish(!state.handled);
+    }
+  });
 }
 
 function createWebhookTools(
@@ -4248,10 +4661,10 @@ function createWebhookTools(
         }),
       }
       : {}),
-    ...(runtime.behavior.voicemailHandling
+    ...(voicemailState.policy.enabled
       ? {
         voicemail_detected: llm.tool({
-          description: "Mark that voicemail or an answering machine was reached, optionally leave the configured message, and end the call.",
+          description: "Mark that voicemail or an answering machine was reached and immediately end the call.",
           parameters: {
             type: "object",
             properties: {
@@ -4262,17 +4675,9 @@ function createWebhookTools(
             if (voicemailState.handled) {
               return JSON.stringify({ voicemailDetected: true, alreadyHandled: true });
             }
-            voicemailState.handled = true;
-            await markVoicemailDetected(roomName);
-            if (runtime.behavior.voicemailAction === "leave-message" && runtime.behavior.voicemailMessage) {
-              await session.say(runtime.behavior.voicemailMessage, {
-                allowInterruptions: false,
-                addToChatCtx: true,
-              });
-            }
-            const reason = String(args.reason ?? "voicemail_detected").slice(0, 120) || "voicemail_detected";
-            session.shutdown({ reason: "voicemail_detected" });
-            return JSON.stringify({ voicemailDetected: true, reason, action: runtime.behavior.voicemailAction });
+            const reason = String(args.reason ?? "llm_tool_voicemail").slice(0, 120) || "llm_tool_voicemail";
+            await voicemailState.triggerHangup(reason);
+            return JSON.stringify({ voicemailDetected: true, reason, action: voicemailState.policy.action });
           },
         }),
       }
@@ -4582,16 +4987,122 @@ export default defineAgent({
         elapsedMs: Date.now() - jobStartedAt,
       }),
     );
+    const activePipelineVad = runtime.pipelineMode === "pipeline"
+      ? vadForRuntime(
+        runtime,
+        ctx.proc.userData.vad,
+        pipelineTurnStrategy(runtime, sarvamRealtimeSttAvailable),
+      )
+      : undefined;
+    const amdVad = activePipelineVad ?? ctx.proc.userData.vad;
     const session =
       runtime.pipelineMode === "pipeline"
         ? createPipelineSession(
           runtime,
-          vadForRuntime(runtime, ctx.proc.userData.vad, pipelineTurnStrategy(runtime, sarvamRealtimeSttAvailable)),
+          activePipelineVad!,
           sarvamRealtimeSttAvailable,
         )
         : createRealtimeSession(runtime);
-    const trackingClosed = attachCallTracking(session, runtime, roomName);
-    const voicemailState: VoicemailState = { handled: false };
+    const voicemailPolicy = resolveOutboundVoicemailPolicy({
+      callDirection: runtime.callDirection,
+      voicemailHandling: runtime.behavior.voicemailHandling,
+      voicemailAction: runtime.behavior.voicemailAction,
+      voicemailMessage: runtime.behavior.voicemailMessage,
+      metadata: runtime.metadata,
+    });
+    const classifierLlmBundle = voicemailPolicy.enabled
+      ? createVoicemailClassifierLlm(session)
+      : { llm: null, owned: false };
+    const voicemailState: VoicemailState = {
+      handled: false,
+      reason: "",
+      policy: voicemailPolicy,
+      callerReadyAt: null,
+      callerTurnCount: 0,
+      earlyTranscriptParts: [],
+      latestInterimTranscript: "",
+      classifierLlm: classifierLlmBundle.llm,
+      recordTranscript(text, isFinal) {
+        const clean = text.trim();
+        if (!clean) return;
+        if (isFinal) {
+          this.latestInterimTranscript = "";
+          if (this.earlyTranscriptParts[this.earlyTranscriptParts.length - 1] !== clean) {
+            this.earlyTranscriptParts.push(clean);
+            if (this.earlyTranscriptParts.length > 8) this.earlyTranscriptParts.shift();
+          }
+        } else {
+          this.latestInterimTranscript = clean;
+        }
+      },
+      accumulatedTranscript() {
+        return [...this.earlyTranscriptParts, this.latestInterimTranscript]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+      },
+      elapsedSinceCallerReadyMs() {
+        return this.callerReadyAt === null ? 0 : Date.now() - this.callerReadyAt;
+      },
+      inEarlyWindow() {
+        return this.callerTurnCount <= 4 && this.elapsedSinceCallerReadyMs() <= 45_000;
+      },
+      async triggerHangup(reason: string) {
+        if (this.handled) return;
+        this.handled = true;
+        this.reason = reason.trim().slice(0, 120) || "voicemail_detected";
+        this.abortPreGreeting?.();
+        console.log(JSON.stringify({
+          event: "voicemail-hangup-triggered",
+          room: roomName,
+          pipelineMode: runtime.pipelineMode,
+          action: this.policy.action,
+          reason: this.reason,
+        }));
+        if (this.policy.action === "leave-message" && this.policy.leaveMessageText) {
+          try {
+            await session.interrupt({ force: true }).await;
+          } catch {
+            // session activity may not be running yet
+          }
+          await session.say(this.policy.leaveMessageText, {
+            allowInterruptions: false,
+            addToChatCtx: true,
+          }).waitForPlayout().catch(() => undefined);
+          await failCallAsVoicemail(roomName, this.reason).catch(() => undefined);
+          session.shutdown({ reason: "voicemail_detected", drain: true });
+          void ctx.deleteRoom(roomName).catch(() => undefined);
+          return;
+        }
+
+        try {
+          await session.interrupt({ force: true }).await;
+        } catch {
+          // session activity may not be running yet
+        }
+        await failCallAsVoicemail(roomName, this.reason).catch((error) => {
+          console.error(JSON.stringify({
+            event: "voicemail-fail-record-error",
+            room: roomName,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        });
+        session.shutdown({ reason: "voicemail_detected", drain: false });
+        void ctx.deleteRoom(roomName).catch((error) => {
+          console.error(JSON.stringify({
+            event: "voicemail-room-delete-failed",
+            room: roomName,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        });
+      },
+    };
+    session.once(voice.AgentSessionEventTypes.Close, () => {
+      if (classifierLlmBundle.owned && classifierLlmBundle.llm) {
+        void classifierLlmBundle.llm.aclose().catch(() => undefined);
+      }
+    });
+    const trackingClosed = attachCallTracking(session, runtime, roomName, voicemailState);
     const transferState: TransferState = { transferred: false };
     const agentTools = createWebhookTools(runtime, roomName, session, voicemailState, transferState);
     const geminiContextCacheTask = prepareGeminiVoiceContextCache(runtime, agentTools);
@@ -4664,8 +5175,9 @@ export default defineAgent({
           runtime,
           roomName,
           agentTools,
-          runtime.behavior.voicemailHandling && runtime.callDirection === "outbound"
-            ? (activeSession) => detectAnsweringMachine(activeSession, runtime, roomName, voicemailState)
+          voicemailState,
+          voicemailPolicy.enabled
+            ? (activeSession) => detectAnsweringMachine(activeSession, runtime, roomName, voicemailState, amdVad)
             : undefined,
         ),
         room: ctx.room,

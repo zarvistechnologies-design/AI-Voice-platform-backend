@@ -30,6 +30,15 @@ import {
   campaignFollowUpOutcomeIsEligible,
   campaignFollowUpOutcomes as allowedFollowUpOutcomes,
 } from "../services/campaignFollowUpPolicy.js";
+import { isVoicemailCallRecord } from "../services/voicemailPolicy.js";
+
+const connectedCallMongoExpr = {
+  $and: [
+    { $ne: [{ $ifNull: ["$startedAt", null] }, null] },
+    { $ne: ["$voicemailDetected", true] },
+    { $ne: ["$endReason", "voicemail_detected"] },
+  ],
+};
 
 const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const campaignStatuses = ["draft", "scheduled", "running", "paused", "completed", "cancelled", "failed"];
@@ -64,7 +73,11 @@ function qaForLead(
 ) {
   const outcome = String(lead.outcome ?? "unknown");
   const checks = {
-    connected: Boolean(latestCall?.startedAt),
+    connected: Boolean(latestCall?.startedAt) && !isVoicemailCallRecord({
+      voicemailDetected: Boolean(latestCall?.voicemailDetected),
+      endReason: typeof latestCall?.endReason === "string" ? latestCall.endReason : "",
+      tags: Array.isArray(latestCall?.tags) ? (latestCall.tags as string[]) : [],
+    }),
     outcomeClassified: outcome !== "unknown",
     goalReached: ["qualified", "resolved"].includes(outcome) || lead.conversionStatus === "verified",
     followUpHandled: outcome !== "follow_up"
@@ -821,7 +834,7 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
         $group: {
           _id: null,
           attempts: { $sum: 1 },
-          connected: { $sum: { $cond: [{ $ne: [{ $ifNull: ["$startedAt", null] }, null] }, 1, 0] } },
+          connected: { $sum: { $cond: [connectedCallMongoExpr, 1, 0] } },
           voicemail: { $sum: { $cond: ["$voicemailDetected", 1, 0] } },
           failed: { $sum: { $cond: [{ $eq: ["$status", "failed"] }, 1, 0] } },
           totalCost: {
@@ -846,7 +859,7 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
       {
         $group: {
           _id: "$campaignLeadId",
-          connected: { $max: { $cond: [{ $ne: [{ $ifNull: ["$startedAt", null] }, null] }, 1, 0] } },
+          connected: { $max: { $cond: [connectedCallMongoExpr, 1, 0] } },
         },
       },
       {
@@ -921,7 +934,7 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
         $group: {
           _id: { $dateToString: { date: { $ifNull: ["$startedAt", "$createdAt"] }, format: "%Y-%m-%d", timezone: campaign.timezone } },
           attempts: { $sum: 1 },
-          connected: { $sum: { $cond: [{ $ne: [{ $ifNull: ["$startedAt", null] }, null] }, 1, 0] } },
+          connected: { $sum: { $cond: [connectedCallMongoExpr, 1, 0] } },
           cost: {
             $sum: {
               $multiply: [
@@ -955,7 +968,7 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
     ]),
     CallDetailRecordModel.find({ campaignId: campaign._id })
       .sort({ createdAt: 1 })
-      .select("campaignLeadId status startedAt endReason errorMessage")
+      .select("campaignLeadId status startedAt endReason errorMessage voicemailDetected tags")
       .lean(),
   ]);
   const leads = leadGroups[0] ?? {
@@ -1023,7 +1036,7 @@ export async function getCampaignResults(request: AuthenticatedRequest, response
     attemptIndexByLead.set(leadKey, attemptNumber);
     const bucket = attemptBuckets.get(attemptNumber) ?? { totalCalls: 0, connected: 0, failed: 0 };
     bucket.totalCalls += 1;
-    if (call.startedAt) bucket.connected += 1;
+    if (call.startedAt && !isVoicemailCallRecord(call)) bucket.connected += 1;
     if (call.status === "failed" || call.status === "cancelled") {
       bucket.failed += 1;
       const reason = String(call.errorMessage || call.endReason || "Call failed").trim() || "Call failed";

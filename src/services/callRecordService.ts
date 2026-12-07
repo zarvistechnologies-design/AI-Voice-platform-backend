@@ -828,6 +828,79 @@ export async function markVoicemailDetected(roomName: string) {
   );
 }
 
+export async function failCallAsVoicemail(
+  roomName: string,
+  detail = "",
+) {
+  const endedAt = new Date();
+  const errorMessage = detail
+    ? `Voicemail detected (${detail.slice(0, 80)}); call disconnected.`
+    : "Voicemail detected; call disconnected.";
+  const call = await CallDetailRecordModel.findOneAndUpdate(
+    {
+      livekitRoomName: roomName,
+      status: { $in: openCallStatuses },
+    },
+    {
+      $set: {
+        voicemailDetected: true,
+        status: "failed",
+        endedAt,
+        endReason: "voicemail_detected",
+        errorMessage,
+        ...terminalFinalizationPending(),
+      },
+      $addToSet: { tags: "voicemail" },
+      $inc: { terminalDataRevision: 1 },
+    },
+    { new: true },
+  );
+  if (call) {
+    const persisted = await persistTerminalDuration(call, endedAt);
+    if (persisted) {
+      await releaseWhiteLabelCallSlot(persisted._id, persisted.ownerId);
+      dispatchImmediateTerminalWebhook(persisted);
+    }
+    return persisted;
+  }
+
+  // If a concurrent room/participant webhook already marked the unfinalized
+  // call as completed while voicemail detection was settling, reclassify it
+  // to failed before terminal finalization runs.
+  const reclassified = await CallDetailRecordModel.findOneAndUpdate(
+    {
+      livekitRoomName: roomName,
+      status: "completed",
+      $or: [{ terminalFinalizedAt: { $exists: false } }, { terminalFinalizedAt: null }],
+    },
+    {
+      $set: {
+        voicemailDetected: true,
+        status: "failed",
+        endReason: "voicemail_detected",
+        errorMessage,
+        ...terminalFinalizationPending(),
+      },
+      $addToSet: { tags: "voicemail" },
+      $inc: { terminalDataRevision: 1 },
+    },
+    { new: true },
+  );
+  if (reclassified) {
+    await releaseWhiteLabelCallSlot(reclassified._id, reclassified.ownerId);
+    return reclassified;
+  }
+
+  return CallDetailRecordModel.findOneAndUpdate(
+    { livekitRoomName: roomName },
+    {
+      $set: { voicemailDetected: true },
+      $addToSet: { tags: "voicemail" },
+    },
+    { new: true },
+  );
+}
+
 export async function markDoNotCallDetected(roomName: string, phrase = "") {
   const trimmedPhrase = phrase.trim().slice(0, 500);
   const $set: Record<string, unknown> = {
@@ -1473,6 +1546,9 @@ export async function finalizeTerminalCall(roomName: string) {
 }
 
 export async function completeCall(roomName: string, endReason = "completed") {
+  if (endReason === "voicemail_detected") {
+    return failCallAsVoicemail(roomName);
+  }
   const endedAt = new Date();
   // A room can finish after the SIP dial request times out even though the
   // customer never joined. Do not classify that setup interval as a completed
@@ -1509,6 +1585,7 @@ export async function completeCall(roomName: string, endReason = "completed") {
     {
       livekitRoomName: roomName,
       status: { $in: openCallStatuses },
+      voicemailDetected: { $ne: true },
     },
     {
       $set: {
@@ -1521,7 +1598,13 @@ export async function completeCall(roomName: string, endReason = "completed") {
     },
     { new: true },
   );
-  if (!call) return CallDetailRecordModel.findOne({ livekitRoomName: roomName });
+  if (!call) {
+    const existing = await CallDetailRecordModel.findOne({ livekitRoomName: roomName });
+    if (existing && openCallStatuses.includes(existing.status as (typeof openCallStatuses)[number]) && existing.voicemailDetected) {
+      return failCallAsVoicemail(roomName);
+    }
+    return existing;
+  }
   const persisted = await persistTerminalDuration(call, endedAt);
   if (persisted) {
     await releaseWhiteLabelCallSlot(persisted._id, persisted.ownerId);
