@@ -38,9 +38,10 @@ import { connectDatabase } from "./config/database.js";
 import { waitForCallerReady } from "./services/callerAnswerService.js";
 import { env } from "./config/env.js";
 import { CallDetailRecordModel } from "./models/CallDetailRecord.js";
+import { CampaignLeadModel } from "./models/CampaignLead.js";
 import { PhoneNumberModel } from "./models/PhoneNumber.js";
 import { VoiceAgentModel } from "./models/VoiceAgent.js";
-import { executeWebhookTool, objectArgs } from "./services/agentToolService.js";
+import { executeWebhookTool, interpolateWebhookUrl, objectArgs } from "./services/agentToolService.js";
 import { customerAcceptedWhatsAppDetailsOffer, customerExplicitlyRequestedWhatsAppDetails } from "./services/automationDecisionService.js";
 import {
   appointmentToolFailureMessage,
@@ -3778,6 +3779,17 @@ async function callRecordWebhookContext(roomName: string) {
   const call = await CallDetailRecordModel.findOne({ livekitRoomName: roomName }).lean();
   if (!call) return {};
 
+  let customFields = objectRecord((call as Record<string, unknown>).customFields);
+  if (Object.keys(customFields).length === 0 && call.campaignLeadId) {
+    const lead = await CampaignLeadModel.findById(call.campaignLeadId)
+      .select("customFields")
+      .lean()
+      .catch(() => null);
+    customFields = objectRecord(lead?.customFields);
+  }
+  const metadata = objectRecord((call as Record<string, unknown>).metadata);
+  const structuredOutput = objectRecord(call.structuredOutput);
+
   const route = callRouteNumbers(call);
   const recording = {
     key: call.recordingKey ?? "",
@@ -3789,6 +3801,13 @@ async function callRecordWebhookContext(roomName: string) {
   };
 
   return {
+    ...customFields,
+    customFields,
+    campaignId: call.campaignId ? String(call.campaignId) : "",
+    campaignLeadId: call.campaignLeadId ? String(call.campaignLeadId) : "",
+    structuredOutput,
+    structuredOutputStatus: call.structuredOutputStatus ?? "",
+    ...(Object.keys(metadata).length > 0 ? { callMetadata: metadata } : {}),
     call: {
       id: String(call._id ?? ""),
       status: call.status,
@@ -3798,6 +3817,10 @@ async function callRecordWebhookContext(roomName: string) {
       endedAt: isoDateString(call.endedAt),
       endReason: call.endReason ?? "",
       errorMessage: call.errorMessage ?? "",
+      campaignId: call.campaignId ? String(call.campaignId) : "",
+      campaignLeadId: call.campaignLeadId ? String(call.campaignLeadId) : "",
+      customFields,
+      structuredOutput,
       callerNumber: route.fromPhone,
       calledNumber: route.toPhone,
       from_number: route.fromPhone,
@@ -4689,10 +4712,11 @@ async function callLifecycleWebhook(
   timeoutMs = 8000,
 ) {
   if (!url) return "";
+  const resolvedUrl = interpolateWebhookUrl(url, payload);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, {
+    const response = await fetch(resolvedUrl, {
       method: "POST",
       signal: controller.signal,
       headers: { "Content-Type": "application/json" },

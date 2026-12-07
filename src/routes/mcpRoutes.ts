@@ -127,19 +127,83 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
   server.registerTool(
     "update_agent",
     {
-      description: "Update the configuration of an existing voice agent (modify prompt, greeting, status, or language).",
+      description: "Update the configuration of an existing voice agent (prompt, greeting, status, language, voice, voiceSpeed, pipeline/realtime models, turn detection/voicemail behavior, webhooks, and analysisPlan).",
       inputSchema: z.object({
         agentNameOrId: z.string().describe("The name or ID of the voice agent to update."),
+        name: z.string().optional().describe("Updated agent display name."),
+        team: z.string().optional().describe("Updated team name."),
         prompt: z.string().optional().describe("Updated system instructions/prompt."),
         firstMessage: z.string().optional().describe("Updated greeting."),
+        firstMessageMode: z.enum(["assistant-speaks-first", "user-speaks-first", "model-generated"]).optional().describe("Greeting turn mode."),
         language: z.string().optional().describe("Updated language."),
         status: z.enum(["Live", "Draft", "Paused"]).optional().describe("Updated status."),
+        pipelineMode: z.enum(["realtime", "pipeline"]).optional().describe("Voice engine mode."),
+        realtimeProvider: z.string().optional().describe("Realtime provider (e.g. 'gemini', 'openai')."),
+        realtimeModel: z.string().optional().describe("Realtime model ID."),
+        llmProvider: z.string().optional().describe("Pipeline LLM provider."),
+        llmModel: z.string().optional().describe("Pipeline LLM model ID."),
+        sttProvider: z.string().optional().describe("Pipeline STT provider."),
+        sttModel: z.string().optional().describe("Pipeline STT model ID."),
+        ttsProvider: z.string().optional().describe("Pipeline TTS provider."),
+        ttsModel: z.string().optional().describe("Pipeline TTS model ID."),
+        voice: z.string().optional().describe("Voice speaker or voice ID."),
+        voiceSpeed: z.number().min(0.5).max(2).optional().describe("Speaking speed multiplier (0.5 to 2.0)."),
+        interruptionSensitivity: z.enum(["low", "medium", "high"]).optional().describe("Caller interruption sensitivity."),
+        temperature: z.number().min(0).max(2).optional().describe("Sampling temperature (0 to 2)."),
+        behavior: z.object({
+          interruptions: z.boolean().optional(),
+          userStartsFirst: z.boolean().optional(),
+          endpointingMode: z.enum(["fast", "balanced", "patient"]).optional(),
+          responseDelayMs: z.number().min(0).max(5000).optional(),
+          maxIdleSeconds: z.number().min(5).max(600).optional(),
+          maxCallDurationSeconds: z.number().min(30).max(7200).optional(),
+          voicemailHandling: z.boolean().optional(),
+          voicemailAction: z.enum(["leave-message", "hangup"]).optional(),
+          voicemailMessage: z.string().optional(),
+        }).optional().describe("Turn detection, silence timeout, interruption, and voicemail settings."),
+        callSettings: z.object({
+          recordingEnabled: z.boolean().optional(),
+          doNotCallDetection: z.boolean().optional(),
+          sessionContinuation: z.boolean().optional(),
+          memoryEnabled: z.boolean().optional(),
+        }).optional(),
+        prefetchWebhook: z.string().optional().describe("Pre-call context fetch webhook URL (empty string clears it)."),
+        endOfCallWebhook: z.string().optional().describe("End-of-call webhook URL; supports dynamic URL variables like {{lead_key}}."),
+        dynamicVariables: z.array(z.string()).optional().describe("List of dynamic variable names used in the prompt."),
+        analysisPlan: z.object({
+          enabled: z.boolean().optional(),
+          fields: z.array(z.object({
+            key: z.string(),
+            label: z.string().optional(),
+            type: z.enum(["string", "number", "boolean", "date", "enum"]).optional(),
+            description: z.string().optional(),
+            required: z.boolean().optional(),
+            options: z.array(z.string()).optional(),
+          })).max(20).optional(),
+        }).optional().describe("Post-call structured extraction fields (structuredOutput)."),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "update_agent", JSON.stringify(args))) }] }
+      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "update_agent", JSON.stringify(args), { userId })) }] }
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can update voice agents." }] },
+  );
+
+  server.registerTool(
+    "start_outbound_call",
+    {
+      description: "Start a single test or outbound call to a phone number using a Live voice agent with optional prompt/webhook metadata.",
+      inputSchema: z.object({
+        agentNameOrId: z.string().describe("Live voice agent name or ID."),
+        phoneNumber: z.string().describe("Destination phone number in E.164 format with country code (e.g. +919876543210)."),
+        phoneNumberId: z.string().optional().describe("Optional Ready outbound phone number record ID."),
+        metadata: z.record(z.string(), z.unknown()).optional().describe("Dynamic variables passed into the agent prompt and webhooks."),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    async (args) => canWrite
+      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "start_outbound_call", JSON.stringify(args), { userId })) }] }
+      : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can trigger outbound calls." }] },
   );
 
   server.registerTool(
@@ -257,6 +321,150 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async (args) => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "search_agent_knowledge", JSON.stringify(args))) }] }),
+  );
+
+  server.registerTool(
+    "create_campaign",
+    {
+      description: "Create a new outbound calling campaign in draft status for a Live agent.",
+      inputSchema: z.object({
+        name: z.string().describe("Campaign name."),
+        agentNameOrId: z.string().describe("Live voice agent name or ID."),
+        phoneNumberId: z.string().optional().describe("Optional Ready outbound phone number ID; defaults to an assigned Ready number."),
+        goal: z.string().optional().describe("Campaign goal."),
+        successCriteria: z.string().optional().describe("Criteria for qualified/successful calls."),
+        timezone: z.string().optional().describe("IANA timezone (e.g. 'Asia/Kolkata')."),
+        windowStart: z.string().optional().describe("Daily calling start time HH:mm (default '09:00')."),
+        windowEnd: z.string().optional().describe("Daily calling end time HH:mm (default '18:00')."),
+        dailyLimit: z.number().int().min(1).max(100000).optional(),
+        concurrency: z.number().int().min(1).max(100).optional(),
+        maxAttempts: z.number().int().min(1).max(10).optional(),
+        retryGapSeconds: z.number().int().min(60).max(2592000).optional(),
+        detectVoicemail: z.boolean().optional(),
+        automaticCallbacks: z.boolean().optional(),
+        idempotencyKey: z.string().optional(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (args) => canWrite
+      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "create_campaign", JSON.stringify(args), { userId })) }] }
+      : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can create campaigns." }] },
+  );
+
+  server.registerTool(
+    "add_campaign_contacts",
+    {
+      description: "Upload 1 to 500 contacts with custom variables (customer_name, bank, city, lead_key, d_check, etc.) to a draft campaign.",
+      inputSchema: z.object({
+        campaignNameOrId: z.string().describe("Draft campaign name or ID."),
+        contacts: z.array(z.object({
+          phone: z.string().describe("Destination E.164 phone number with country code."),
+          name: z.string().optional(),
+          email: z.string().optional(),
+          company: z.string().optional(),
+          customFields: z.record(z.string(), z.unknown()).optional().describe("Custom variables such as lead_key, d_check, bank, city."),
+          automationConsentConfirmed: z.boolean().optional(),
+        })).min(1).max(500),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (args) => canWrite
+      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "add_campaign_contacts", JSON.stringify(args), { userId })) }] }
+      : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can add campaign contacts." }] },
+  );
+
+  server.registerTool(
+    "control_campaign",
+    {
+      description: "Launch (start), pause, resume, or cancel an outbound campaign.",
+      inputSchema: z.object({
+        campaignNameOrId: z.string().describe("Campaign name or ID."),
+        action: z.enum(["launch", "pause", "resume", "cancel"]).describe("Lifecycle action."),
+        mode: z.enum(["now", "schedule"]).optional().describe("Used with action='launch'."),
+        scheduledAt: z.string().optional().describe("ISO timestamp when action='launch' and mode='schedule'."),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async (args) => canWrite
+      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "control_campaign", JSON.stringify(args), { userId })) }] }
+      : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can control campaigns." }] },
+  );
+
+  server.registerTool(
+    "add_agent_knowledge",
+    {
+      description: "Add a text document or webpage URL knowledge source to a voice agent.",
+      inputSchema: z.object({
+        agentNameOrId: z.string().describe("Voice agent name or ID."),
+        sourceType: z.enum(["text", "url"]).describe("Source type: 'text' or 'url'."),
+        name: z.string().optional().describe("Name of the knowledge source."),
+        content: z.string().optional().describe("Text content (when sourceType='text')."),
+        url: z.string().optional().describe("HTTP/HTTPS webpage URL (when sourceType='url')."),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (args) => canWrite
+      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "add_agent_knowledge", JSON.stringify(args), { userId })) }] }
+      : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can modify knowledge sources." }] },
+  );
+
+  server.registerTool(
+    "list_webhooks",
+    {
+      description: "List configured workspace outbound webhooks and available event types.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async () => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "list_webhooks", "{}", { userId })) }] }),
+  );
+
+  server.registerTool(
+    "create_webhook",
+    {
+      description: "Create a webhook endpoint (e.g. for TeleCRM or custom CRM) subscribing to call.started, call.ended, call.failed, or transcript.ready.",
+      inputSchema: z.object({
+        name: z.string().optional().describe("Webhook name (e.g. 'TeleCRM')."),
+        url: z.string().describe("HTTP or HTTPS destination URL."),
+        events: z.array(z.enum(["call.started", "call.ended", "call.failed", "transcript.ready"])).optional(),
+        enabled: z.boolean().optional(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (args) => canWrite
+      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "create_webhook", JSON.stringify(args), { userId })) }] }
+      : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can create webhooks." }] },
+  );
+
+  server.registerTool(
+    "delete_webhook",
+    {
+      description: "Delete a workspace webhook endpoint by ID.",
+      inputSchema: z.object({ webhookId: z.string().describe("Webhook ID.") }),
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    },
+    async (args) => canWrite
+      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "delete_webhook", JSON.stringify(args), { userId })) }] }
+      : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can delete webhooks." }] },
+  );
+
+  server.registerTool(
+    "list_connected_integrations",
+    {
+      description: "List connected third-party CRM/workspace integrations in this Vozon workspace.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async () => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "list_connected_integrations", "{}", { userId })) }] }),
+  );
+
+  server.registerTool(
+    "get_billing_summary",
+    {
+      description: "View workspace wallet balance, currency, credit/minute usage, and plan limits.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async () => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_billing_summary", "{}", { userId })) }] }),
   );
 
   server.registerTool("list_automations", {

@@ -3,6 +3,7 @@ import { startSession, type ClientSession, type Types } from "mongoose";
 
 import { env } from "../config/env.js";
 import { CallDetailRecordModel } from "../models/CallDetailRecord.js";
+import { CampaignLeadModel } from "../models/CampaignLead.js";
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
 import { HttpError } from "../utils/httpError.js";
 import { deductCreditsForCall } from "./billingService.js";
@@ -33,6 +34,7 @@ export type CallMetadata = {
   callId?: string;
   ownerId?: string;
   agentId?: string;
+  customFields?: Record<string, unknown>;
   callDirection?: string;
   fromPhone?: string;
   toPhone?: string;
@@ -339,6 +341,8 @@ type CreateCallRecordInput = {
   phoneNumberId?: string | Types.ObjectId;
   campaignId?: string | Types.ObjectId;
   campaignLeadId?: string | Types.ObjectId;
+  customFields?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
   pipelineMode?: "pipeline" | "realtime";
   realtimeProvider?: string;
   realtimeModel?: string;
@@ -430,6 +434,44 @@ async function reserveWhiteLabelCallSlot(ownerId: string, session: ClientSession
   return true;
 }
 
+function plainRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+async function withCampaignLeadCustomFields(payload: Record<string, unknown>) {
+  const existingCustomFields = plainRecord(payload.customFields);
+  const existingMetadata = plainRecord(payload.metadata);
+  if (Object.keys(existingCustomFields).length > 0 || !payload.campaignLeadId) {
+    return {
+      ...payload,
+      customFields: existingCustomFields,
+      metadata: existingMetadata,
+    };
+  }
+  try {
+    const lead = await CampaignLeadModel.findById(payload.campaignLeadId)
+      .select("customFields")
+      .lean();
+    const leadCustomFields = plainRecord(lead?.customFields);
+    return {
+      ...payload,
+      customFields: leadCustomFields,
+      metadata: {
+        ...leadCustomFields,
+        ...existingMetadata,
+      },
+    };
+  } catch {
+    return {
+      ...payload,
+      customFields: existingCustomFields,
+      metadata: existingMetadata,
+    };
+  }
+}
+
 async function createCallRecordInSession(input: CreateCallRecordInput, session: ClientSession) {
   const existing = await CallDetailRecordModel.findOne({ livekitRoomName: input.livekitRoomName }).session(session);
   if (existing) return existing;
@@ -439,6 +481,8 @@ async function createCallRecordInSession(input: CreateCallRecordInput, session: 
     {
       $setOnInsert: {
         ...input,
+        customFields: plainRecord(input.customFields),
+        metadata: plainRecord(input.metadata),
         orgId: input.ownerId,
         status: input.direction === "outbound" ? "ringing" : "initiated",
         capacitySlotReserved,
@@ -519,6 +563,14 @@ export async function ensureCallRecordForRoom(
     const update: Record<string, unknown> = {};
     if (numbers.callerNumber && !existing.callerNumber) update.callerNumber = numbers.callerNumber;
     if (numbers.calledNumber && !existing.calledNumber) update.calledNumber = numbers.calledNumber;
+    const parsedMetadata = plainRecord(parsed.metadata);
+    const parsedCustomFields = plainRecord(parsed.customFields);
+    if (Object.keys(parsedMetadata).length > 0 && Object.keys(plainRecord((existing as unknown as Record<string, unknown>).metadata)).length === 0) {
+      update.metadata = parsedMetadata;
+    }
+    if (Object.keys(parsedCustomFields).length > 0 && Object.keys(plainRecord((existing as unknown as Record<string, unknown>).customFields)).length === 0) {
+      update.customFields = parsedCustomFields;
+    }
     if (options.authoritativeRuntime) {
       if (parsed.ownerId && String(existing.ownerId) !== parsed.ownerId) {
         throw new Error("Authoritative call runtime does not match the call owner.");
@@ -1225,21 +1277,24 @@ function dispatchImmediateTerminalWebhook(call: {
   ownerId: unknown;
   toObject(): Record<string, unknown>;
 }) {
-  const payload = call.toObject();
-  const callId = String(call.id ?? payload._id ?? "").trim();
+  const rawPayload = call.toObject();
+  const callId = String(call.id ?? rawPayload._id ?? "").trim();
   if (!callId) return;
-  void enqueueWebhookEvent(
-    String(call.ownerId),
-    "call.ended",
-    payload,
-    `${callId}:immediate`,
-  ).catch((error) => {
-    console.error(JSON.stringify({
-      event: "immediate-call-ended-webhook-failed",
-      callId,
-      error: readableError(error),
-    }));
-  });
+  void withCampaignLeadCustomFields(rawPayload)
+    .then((payload) =>
+      enqueueWebhookEvent(
+        String(call.ownerId),
+        "call.ended",
+        payload,
+        `${callId}:immediate`,
+      ))
+    .catch((error) => {
+      console.error(JSON.stringify({
+        event: "immediate-call-ended-webhook-failed",
+        callId,
+        error: readableError(error),
+      }));
+    });
 }
 
 /**
@@ -1434,7 +1489,7 @@ export async function finalizeTerminalCall(roomName: string) {
     if (!enriched) {
       return CallDetailRecordModel.findOne({ livekitRoomName: roomName });
     }
-    const payload = enriched.toObject();
+    const payload = await withCampaignLeadCustomFields(enriched.toObject());
     const stagedGroups = await Promise.all([
       ...(enriched.status === "failed"
         ? [stageWebhookEvent(enriched.ownerId, "call.failed", payload, enriched.id)]

@@ -437,11 +437,13 @@ async function dialLead(
         ) {
           throw new Error("The campaign caller ID changed or is no longer ready.");
         }
+        const customFields = campaignCustomMetadata(lead.customFields);
         return await startOutboundCall(agent, campaign.ownerId, lead.phone, lockedNumber.number, {
           phoneNumberId: lockedNumber.id,
           callAdmission,
           campaignId: campaign.id,
           campaignLeadId: lead.id,
+          customFields,
           telephonyProvider: lockedNumber.provider,
           outboundTrunkId: lockedNumber.outboundTrunkId,
           metadata,

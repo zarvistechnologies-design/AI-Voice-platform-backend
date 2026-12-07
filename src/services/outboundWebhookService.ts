@@ -87,7 +87,7 @@ function routeNumberDetails(raw: Record<string, unknown>) {
   };
 }
 
-function webhookData(data: unknown) {
+export function webhookData(data: unknown) {
   const raw = objectValue(data);
   if (!raw || (!("callerNumber" in raw) && !("calledNumber" in raw) && !("livekitRoomName" in raw))) {
     return data;
@@ -98,6 +98,8 @@ function webhookData(data: unknown) {
   const voip = objectValue(raw.voip);
   return {
     ...raw,
+    customFields: objectValue(raw.customFields),
+    metadata: objectValue(raw.metadata),
     callerNumber: route.callerNumber,
     calledNumber: route.calledNumber,
     callerNumberSource: route.callerNumberSource,

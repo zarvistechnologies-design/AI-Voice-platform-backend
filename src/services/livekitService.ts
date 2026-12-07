@@ -1503,6 +1503,7 @@ export async function startOutboundCall(
     callAdmission: PhoneNumberCallAdmissionLease;
     campaignId?: string;
     campaignLeadId?: string;
+    customFields?: Record<string, unknown>;
     metadata?: Record<string, unknown>;
     telephonyProvider?: string;
     outboundTrunkId?: string;
@@ -1534,6 +1535,12 @@ export async function startOutboundCall(
     }
     call = await options.callAdmission.linearizeCallStart((session, currentSetupToken) => {
       setupToken = currentSetupToken;
+      const callMetadata = options.metadata && typeof options.metadata === "object" && !Array.isArray(options.metadata)
+        ? options.metadata
+        : {};
+      const callCustomFields = options.customFields && typeof options.customFields === "object" && !Array.isArray(options.customFields)
+        ? options.customFields
+        : {};
       return createCallRecord({
         ownerId,
         agentId: agent._id,
@@ -1544,6 +1551,8 @@ export async function startOutboundCall(
         phoneNumberId: options.phoneNumberId,
         campaignId: options.campaignId,
         campaignLeadId: options.campaignLeadId,
+        customFields: callCustomFields,
+        metadata: callMetadata,
         outboundSetupPending: true,
         outboundSetupToken: currentSetupToken,
         outboundSetupStage: "starting",

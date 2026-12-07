@@ -15,6 +15,11 @@ import {
 import { env } from "../config/env.js";
 import { HttpError } from "../utils/httpError.js";
 import { listAssistantIntegrations, previewAssistantIntegration } from "./assistantIntegrationService.js";
+import {
+  applyExtendedAgentUpdate,
+  runMcpParityTool,
+  type AssistantToolExecutionContext,
+} from "./mcpParityToolService.js";
 import { defaultAgentModelStack, type WhiteLabelModelAccess } from "./whiteLabelModelAccessService.js";
 
 export const assistantToolDefinitions = [
@@ -85,7 +90,7 @@ export const assistantToolDefinitions = [
     type: "function",
     function: {
       name: "update_agent",
-      description: "Update the configuration of an existing voice agent (modify system prompt, change firstMessage greeting, status, or language).",
+      description: "Update the configuration of an existing voice agent: prompt, greeting (firstMessage), language, status, voice, speed, pipeline/realtime models, turn detection/silence/interruptions/voicemail behavior, webhooks, and post-call extraction analysisPlan.",
       parameters: {
         type: "object",
         properties: {
@@ -101,6 +106,11 @@ export const assistantToolDefinitions = [
             type: "string",
             description: "Updated first greeting spoken by the agent when answering.",
           },
+          firstMessageMode: {
+            type: "string",
+            enum: ["assistant-speaks-first", "user-speaks-first", "model-generated"],
+            description: "Whether the assistant or user speaks first.",
+          },
           language: {
             type: "string",
             description: "Updated primary language (e.g. 'English', 'Hindi', 'Spanish').",
@@ -110,10 +120,236 @@ export const assistantToolDefinitions = [
             enum: ["Live", "Draft", "Paused"],
             description: "Updated status of the agent.",
           },
+          pipelineMode: {
+            type: "string",
+            enum: ["realtime", "pipeline"],
+            description: "Voice engine mode: 'realtime' or 'pipeline'.",
+          },
+          realtimeProvider: { type: "string", description: "Realtime model provider (e.g. 'gemini', 'openai')." },
+          realtimeModel: { type: "string", description: "Realtime model identifier." },
+          llmProvider: { type: "string", description: "Pipeline LLM provider." },
+          llmModel: { type: "string", description: "Pipeline LLM model identifier." },
+          sttProvider: { type: "string", description: "Pipeline STT provider." },
+          sttModel: { type: "string", description: "Pipeline STT model identifier." },
+          ttsProvider: { type: "string", description: "Pipeline TTS provider." },
+          ttsModel: { type: "string", description: "Pipeline TTS model identifier." },
+          voice: { type: "string", description: "Voice ID or speaker name." },
+          voiceSpeed: { type: "number", minimum: 0.5, maximum: 2, description: "Speaking rate multiplier (0.5 to 2.0)." },
+          interruptionSensitivity: { type: "string", enum: ["low", "medium", "high"], description: "Caller interruption sensitivity." },
+          temperature: { type: "number", minimum: 0, maximum: 2, description: "Sampling temperature (0 to 2)." },
+          behavior: {
+            type: "object",
+            description: "Turn detection, silence timeout, interruption toggle, max call duration, and voicemail handling settings.",
+            properties: {
+              interruptions: { type: "boolean" },
+              userStartsFirst: { type: "boolean" },
+              endpointingMode: { type: "string", enum: ["fast", "balanced", "patient"] },
+              responseDelayMs: { type: "number", minimum: 0, maximum: 5000 },
+              maxIdleSeconds: { type: "number", minimum: 5, maximum: 600 },
+              maxCallDurationSeconds: { type: "number", minimum: 30, maximum: 7200 },
+              voicemailHandling: { type: "boolean" },
+              voicemailAction: { type: "string", enum: ["leave-message", "hangup"] },
+              voicemailMessage: { type: "string" },
+            },
+          },
+          prefetchWebhook: { type: "string", description: "URL called before conversation starts to prefetch context (empty string clears it)." },
+          endOfCallWebhook: { type: "string", description: "End-of-call webhook URL; supports dynamic URL templates like {{lead_key}} (empty string clears it)." },
+          dynamicVariables: { type: "array", items: { type: "string" }, description: "Prompt template variable names." },
+          analysisPlan: {
+            type: "object",
+            description: "Post-call structured extraction fields returned in structuredOutput and call.ended webhooks.",
+            properties: {
+              enabled: { type: "boolean" },
+              fields: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    key: { type: "string" },
+                    label: { type: "string" },
+                    type: { type: "string", enum: ["string", "number", "boolean", "date", "enum"] },
+                    description: { type: "string" },
+                    required: { type: "boolean" },
+                    options: { type: "array", items: { type: "string" } },
+                  },
+                  required: ["key"],
+                },
+              },
+            },
+          },
         },
         required: ["agentNameOrId"],
+        additionalProperties: true,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "start_outbound_call",
+      description: "Start a single test or outbound phone call from a Live voice agent with optional metadata variables (e.g. customer_name, offer_bank, lead_key).",
+      parameters: {
+        type: "object",
+        properties: {
+          agentNameOrId: { type: "string", description: "Live agent name or ID to place the call." },
+          phoneNumber: { type: "string", description: "Destination phone number in E.164 format (with country code, e.g. +919876543210)." },
+          phoneNumberId: { type: "string", description: "Optional specific Ready outbound caller ID record ID." },
+          metadata: { type: "object", description: "Dynamic variables passed into the agent prompt and webhooks (e.g. { customer_name, offer_bank, lead_key })." },
+        },
+        required: ["agentNameOrId", "phoneNumber"],
         additionalProperties: false,
       },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "create_campaign",
+      description: "Create a new outbound calling campaign in draft status for a Live agent.",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Campaign name." },
+          agentNameOrId: { type: "string", description: "Live agent name or ID." },
+          phoneNumberId: { type: "string", description: "Optional outbound PhoneNumber ID; defaults to an assigned Ready outbound number." },
+          goal: { type: "string", description: "Campaign goal prompt for evaluation." },
+          successCriteria: { type: "string", description: "Criteria defining a qualified/successful outcome." },
+          timezone: { type: "string", description: "IANA timezone, e.g. 'Asia/Kolkata'." },
+          windowStart: { type: "string", description: "Daily calling window start HH:mm (e.g. '09:00')." },
+          windowEnd: { type: "string", description: "Daily calling window end HH:mm (e.g. '19:00')." },
+          dailyLimit: { type: "integer", minimum: 1, maximum: 100000 },
+          concurrency: { type: "integer", minimum: 1, maximum: 100 },
+          maxAttempts: { type: "integer", minimum: 1, maximum: 10 },
+          retryGapSeconds: { type: "integer", minimum: 60, maximum: 2592000 },
+          detectVoicemail: { type: "boolean" },
+          automaticCallbacks: { type: "boolean" },
+          idempotencyKey: { type: "string" },
+        },
+        required: ["name", "agentNameOrId"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "add_campaign_contacts",
+      description: "Upload contacts with custom variables (customer_name, bank, city, lead_key, d_check, etc.) to a draft campaign.",
+      parameters: {
+        type: "object",
+        properties: {
+          campaignNameOrId: { type: "string", description: "Draft campaign name or ID." },
+          contacts: {
+            type: "array",
+            minItems: 1,
+            maxItems: 500,
+            items: {
+              type: "object",
+              properties: {
+                phone: { type: "string", description: "Destination phone number with country code (E.164)." },
+                name: { type: "string" },
+                email: { type: "string" },
+                company: { type: "string" },
+                customFields: { type: "object", description: "Custom lead variables (e.g. lead_key, d_check, bank, city)." },
+                automationConsentConfirmed: { type: "boolean" },
+              },
+              required: ["phone"],
+            },
+          },
+        },
+        required: ["campaignNameOrId", "contacts"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "control_campaign",
+      description: "Launch (start), pause, resume, or cancel an outbound campaign.",
+      parameters: {
+        type: "object",
+        properties: {
+          campaignNameOrId: { type: "string", description: "Campaign name or ID." },
+          action: { type: "string", enum: ["launch", "pause", "resume", "cancel"], description: "Lifecycle action." },
+          mode: { type: "string", enum: ["now", "schedule"], description: "Used with action='launch'." },
+          scheduledAt: { type: "string", description: "ISO timestamp when action='launch' and mode='schedule'." },
+        },
+        required: ["campaignNameOrId", "action"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "add_agent_knowledge",
+      description: "Add a text document or webpage URL knowledge source to a voice agent for RAG retrieval.",
+      parameters: {
+        type: "object",
+        properties: {
+          agentNameOrId: { type: "string", description: "Voice agent name or ID." },
+          sourceType: { type: "string", enum: ["text", "url"], description: "'text' for raw content or 'url' to crawl a webpage." },
+          name: { type: "string", description: "Document name (required for text, optional for url)." },
+          content: { type: "string", description: "Text content when sourceType='text'." },
+          url: { type: "string", description: "HTTP/HTTPS URL when sourceType='url'." },
+        },
+        required: ["agentNameOrId", "sourceType"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_webhooks",
+      description: "List configured outbound developer/CRM webhooks and supported webhook event types.",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "create_webhook",
+      description: "Create a workspace webhook endpoint (e.g. for CRM / TeleCRM integration) subscribing to call.started, call.ended, call.failed, or transcript.ready.",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Webhook label (e.g. 'TeleCRM Prod')." },
+          url: { type: "string", description: "HTTP or HTTPS destination URL." },
+          events: {
+            type: "array",
+            items: { type: "string", enum: ["call.started", "call.ended", "call.failed", "transcript.ready"] },
+            description: "Subscribed events. Defaults to ['call.ended'].",
+          },
+          enabled: { type: "boolean", description: "Defaults to true." },
+        },
+        required: ["url"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "delete_webhook",
+      description: "Delete a workspace webhook endpoint by ID.",
+      parameters: {
+        type: "object",
+        properties: {
+          webhookId: { type: "string", description: "Webhook endpoint ID." },
+        },
+        required: ["webhookId"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_billing_summary",
+      description: "Get the workspace wallet balance, currency, credit/minute usage, and active plan limits.",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
     },
   },
   {
@@ -274,7 +510,7 @@ async function whiteLabelSubscriptionForAssistant(organizationId: string) {
     brandId: String(organization.whiteLabelBrandId ?? ""),
     status: { $in: ["trialing", "active", "past_due", "paused"] },
   })
-    .select("status limitsSnapshot featuresSnapshot modelAccessSnapshot")
+    .select("status limitsSnapshot featuresSnapshot modelAccessSnapshot allowancesSnapshot usagePricingSnapshot planKey planNameSnapshot currentPeriodStart currentPeriodEnd")
     .lean();
   if (!subscription) throw new HttpError(402, "No active white-label subscription is assigned to this workspace.");
   return subscription;
@@ -302,6 +538,7 @@ export async function runAssistantTool(
   organizationId: string,
   name: string,
   rawArguments: string,
+  context: AssistantToolExecutionContext = {},
 ) {
   let argumentsValue: Record<string, unknown> = {};
   if (rawArguments && rawArguments.trim()) {
@@ -392,10 +629,29 @@ export async function runAssistantTool(
       status: agent.status,
       language: agent.language,
       voice: agent.voice,
+      voiceSpeed: agent.voiceSpeed,
+      interruptionSensitivity: agent.interruptionSensitivity,
+      temperature: agent.temperature,
       phone: agent.phone || null,
       firstMessage: agent.firstMessage,
+      firstMessageMode: agent.firstMessageMode,
       prompt: agent.prompt,
       pipelineMode: agent.pipelineMode,
+      realtimeProvider: agent.realtimeProvider,
+      realtimeModel: agent.realtimeModel,
+      llmProvider: agent.llmProvider,
+      llmModel: agent.llmModel,
+      sttProvider: agent.sttProvider,
+      sttModel: agent.sttModel,
+      ttsProvider: agent.ttsProvider,
+      ttsModel: agent.ttsModel,
+      behavior: agent.behavior,
+      callSettings: agent.callSettings,
+      analysisPlan: agent.analysisPlan,
+      prefetchWebhook: agent.prefetchWebhook || "",
+      endOfCallWebhook: agent.endOfCallWebhook || "",
+      dynamicVariables: agent.dynamicVariables ?? [],
+      knowledgeSourceCount: agent.knowledgeSourceCount ?? 0,
       supportedLanguages: agent.supportedLanguages,
       createdAt: agent.createdAt,
       updatedAt: agent.updatedAt,
@@ -452,7 +708,7 @@ export async function runAssistantTool(
   if (name === "update_agent") {
     const identifier = String(argumentsValue.agentNameOrId ?? "").trim();
     if (!identifier) throw new HttpError(400, "An agent name or ID is required.");
-    await assertAssistantWriteAccess(organizationId);
+    const subscription = await assertAssistantWriteAccess(organizationId);
     const query = Types.ObjectId.isValid(identifier)
       ? { _id: new Types.ObjectId(identifier), ownerId: organizationId }
       : { name: { $regex: new RegExp(`^${identifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") }, ownerId: organizationId };
@@ -468,36 +724,12 @@ export async function runAssistantTool(
       throw new HttpError(404, `No voice agent matching '${identifier}' was found.`);
     }
 
-    const updates: Record<string, unknown> = {};
-    if (typeof argumentsValue.prompt === "string" && argumentsValue.prompt.trim()) {
-      agent.prompt = argumentsValue.prompt.trim();
-      updates.prompt = "Updated system instructions";
-    }
-    if (typeof argumentsValue.firstMessage === "string" && argumentsValue.firstMessage.trim()) {
-      agent.firstMessage = argumentsValue.firstMessage.trim();
-      updates.firstMessage = agent.firstMessage;
-    }
-    if (typeof argumentsValue.language === "string" && argumentsValue.language.trim()) {
-      agent.language = argumentsValue.language.trim();
-      updates.language = agent.language;
-    }
-    if (typeof argumentsValue.status === "string" && ["Live", "Draft", "Paused"].includes(argumentsValue.status)) {
-      agent.status = argumentsValue.status as "Live" | "Draft" | "Paused";
-      updates.status = agent.status;
-    }
-
-    await agent.save();
-
-    return {
-      success: true,
-      agentId: String(agent._id),
-      name: agent.name,
-      status: agent.status,
-      language: agent.language,
-      firstMessage: agent.firstMessage,
-      updatesApplied: updates,
-      message: `Voice agent '${agent.name}' has been updated successfully.`,
-    };
+    return applyExtendedAgentUpdate(
+      organizationId,
+      agent,
+      argumentsValue,
+      subscription?.modelAccessSnapshot as WhiteLabelModelAccess | undefined,
+    );
   }
 
   if (name === "get_call_summary") {
@@ -767,6 +999,12 @@ export async function runAssistantTool(
         ttsVoice: call.ttsVoice || undefined,
       },
       sentiment: call.sentimentLabel || undefined,
+      campaignId: call.campaignId ? String(call.campaignId) : undefined,
+      campaignLeadId: call.campaignLeadId ? String(call.campaignLeadId) : undefined,
+      customFields: (call as Record<string, unknown>).customFields ?? {},
+      metadata: (call as Record<string, unknown>).metadata ?? {},
+      structuredOutput: call.structuredOutput ?? {},
+      structuredOutputStatus: call.structuredOutputStatus || undefined,
     };
   }
 
@@ -798,6 +1036,21 @@ export async function runAssistantTool(
       monthlyFee: p.monthlyFee,
       currency: p.currency,
     }));
+  }
+
+  const parity = await runMcpParityTool(
+    organizationId,
+    name,
+    argumentsValue,
+    {
+      assertReadAccess: assertAssistantReadAccess,
+      assertWriteAccess: assertAssistantWriteAccess,
+      getSubscription: whiteLabelSubscriptionForAssistant,
+    },
+    context,
+  );
+  if (parity.handled) {
+    return parity.result;
   }
 
   throw new HttpError(400, "That Vozon assistant action is not available.");

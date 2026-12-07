@@ -41,6 +41,76 @@ function webhookRequestHeaders(value: AgentWebhookTool["headers"]) {
   return headers;
 }
 
+const urlTemplatePattern = /\{\{([a-zA-Z0-9_.-]+)\}\}|\{([a-zA-Z0-9_.-]+)\}|%7[bB]%7[bB]([a-zA-Z0-9_.-]+)%7[dD]%7[dD]|%7[bB]([a-zA-Z0-9_.-]+)%7[dD]/g;
+
+function templatePrimitiveString(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return undefined;
+}
+
+function buildWebhookTemplateLookup(variables: Record<string, unknown>) {
+  const exact = new Map<string, string>();
+  const lower = new Map<string, string>();
+  const recordEntry = (key: string, value: unknown) => {
+    const resolved = templatePrimitiveString(value);
+    if (resolved === undefined) return;
+    if (!exact.has(key)) exact.set(key, resolved);
+    const normalized = key.toLowerCase();
+    if (!lower.has(normalized)) lower.set(normalized, resolved);
+  };
+
+  for (const [key, value] of Object.entries(variables)) {
+    recordEntry(key, value);
+  }
+  for (const nestedKey of ["customFields", "metadata", "variables"] as const) {
+    const nested = objectArgs(variables[nestedKey]);
+    for (const [key, value] of Object.entries(nested)) {
+      recordEntry(key, value);
+    }
+  }
+  return { exact, lower };
+}
+
+function replaceTemplatePlaceholders(
+  input: string,
+  lookup: { exact: Map<string, string>; lower: Map<string, string> },
+  encodeValue: boolean,
+) {
+  return input.replace(urlTemplatePattern, (match, doubleKey, singleKey, encodedDoubleKey, encodedSingleKey) => {
+    const rawKey = String(doubleKey ?? singleKey ?? encodedDoubleKey ?? encodedSingleKey ?? "").trim();
+    if (!rawKey) return match;
+    const value = lookup.exact.get(rawKey) ?? lookup.lower.get(rawKey.toLowerCase());
+    if (value === undefined) return match;
+    return encodeValue ? encodeURIComponent(value) : value;
+  });
+}
+
+export function interpolateWebhookUrl(
+  rawUrl: string,
+  variables: Record<string, unknown> = {},
+): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  const url = new URL(trimmed);
+  const lookup = buildWebhookTemplateLookup(variables);
+  url.pathname = replaceTemplatePlaceholders(url.pathname, lookup, true);
+  if (url.search) {
+    const nextParams = new URLSearchParams();
+    for (const [paramKey, paramValue] of url.searchParams.entries()) {
+      const nextKey = replaceTemplatePlaceholders(paramKey, lookup, false);
+      const nextValue = replaceTemplatePlaceholders(paramValue, lookup, false);
+      nextParams.append(nextKey, nextValue);
+    }
+    const serialized = nextParams.toString();
+    url.search = serialized ? `?${serialized}` : "";
+  }
+  if (url.hash) {
+    url.hash = replaceTemplatePlaceholders(url.hash, lookup, true);
+  }
+  return url.toString();
+}
+
 function unresolvedVariableReference(value: string) {
   return /^\{\{\s*[a-zA-Z][a-zA-Z0-9_/-]{0,140}\s*\}\}$/.test(value)
     || /^\{[a-zA-Z][a-zA-Z0-9_/-]{0,140}\}$/.test(value);
@@ -146,13 +216,13 @@ export async function executeWebhookTool(
   const startedAt = Date.now();
 
   try {
-    const url = new URL(tool.url);
     const cleanContext = cleanToolArgs(context);
     const cleanArgs = cleanToolArgs(args);
     const mergedArgs = tool.excludeSessionId === false || digitalBotAppointmentWebhookKind(tool) !== null
       ? { ...cleanContext, ...cleanArgs }
       : cleanArgs;
     const requestArgs = addGenericAliases(mergedArgs);
+    const url = new URL(interpolateWebhookUrl(tool.url, { ...cleanContext, ...requestArgs }));
     if (tool.method === "GET") {
       for (const [key, value] of Object.entries(requestArgs)) {
         url.searchParams.set(key, typeof value === "string" ? value : JSON.stringify(value));

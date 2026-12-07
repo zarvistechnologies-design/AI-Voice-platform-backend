@@ -262,13 +262,17 @@ function leadRequestsOptOut(lead: Record<string, unknown>, customFields: Record<
   return ["dnc", "donotcall", "optout", "unsubscribed"].some((key) => truthy(normalized[key]));
 }
 
-async function findCampaign(request: AuthenticatedRequest, includeLease = false) {
-  if (!isValidObjectId(request.params.campaignId)) throw new HttpError(400, "Valid campaignId is required.");
-  const query = CampaignModel.findOne({ _id: request.params.campaignId, ownerId: ownerId(request) });
+async function findCampaignForOrg(orgId: string, campaignId: string, includeLease = false) {
+  if (!isValidObjectId(campaignId)) throw new HttpError(400, "Valid campaignId is required.");
+  const query = CampaignModel.findOne({ _id: campaignId, ownerId: orgId });
   if (includeLease) query.select("+leaseToken +leasedUntil");
   const campaign = await query;
   if (!campaign) throw new HttpError(404, "Campaign not found.");
   return campaign;
+}
+
+async function findCampaign(request: AuthenticatedRequest, includeLease = false) {
+  return findCampaignForOrg(ownerId(request), request.params.campaignId, includeLease);
 }
 
 async function campaignCounts(campaignIds: unknown[]) {
@@ -306,9 +310,12 @@ function serializeCampaign(campaign: CampaignDocument, counts: Record<string, nu
   };
 }
 
-export async function createCampaign(request: AuthenticatedRequest, response: Response) {
-  const orgId = ownerId(request);
-  const body = (request.body ?? {}) as Record<string, unknown>;
+export async function createCampaignForOrg(
+  orgId: string,
+  userId: string,
+  body: Record<string, unknown>,
+  headerIdempotencyKey = "",
+) {
   const followUpEnabled = booleanValue(body.followUpEnabled, false);
   const maxAttempts = boundedInteger(body.maxAttempts, 1, 1, 10);
   const followUpAudience = campaignFollowUpAudiences.includes(body.followUpAudience as typeof campaignFollowUpAudiences[number])
@@ -347,16 +354,15 @@ export async function createCampaign(request: AuthenticatedRequest, response: Re
     throw new HttpError(409, "The organization plan does not allow concurrent voice calls.");
   }
 
-  const idempotencyKey = cleanText(request.get("idempotency-key") || body.idempotencyKey, 160) || randomUUID();
+  const idempotencyKey = cleanText(headerIdempotencyKey || body.idempotencyKey, 160) || randomUUID();
   const existing = await CampaignModel.findOne({ ownerId: orgId, idempotencyKey });
   if (existing) {
-    response.json({ campaign: serializeCampaign(existing) });
-    return;
+    return { campaign: serializeCampaign(existing), statusCode: 200 as const };
   }
 
   const campaign = await CampaignModel.create({
     ownerId: orgId,
-    createdBy: request.user!.id,
+    createdBy: userId,
     idempotencyKey,
     name,
     agentId: agent._id,
@@ -383,13 +389,26 @@ export async function createCampaign(request: AuthenticatedRequest, response: Re
     followUpAudience,
     followUpOutcomes,
   });
-  response.status(201).json({ campaign: serializeCampaign(campaign) });
+  return { campaign: serializeCampaign(campaign), statusCode: 201 as const };
 }
 
-export async function addCampaignLeads(request: AuthenticatedRequest, response: Response) {
-  const campaign = await findCampaign(request);
+export async function createCampaign(request: AuthenticatedRequest, response: Response) {
+  const result = await createCampaignForOrg(
+    ownerId(request),
+    request.user!.id,
+    (request.body ?? {}) as Record<string, unknown>,
+    request.get("idempotency-key") || "",
+  );
+  response.status(result.statusCode).json({ campaign: result.campaign });
+}
+
+export async function addCampaignLeadsForOrg(
+  orgId: string,
+  campaignId: string,
+  leads: Record<string, unknown>[],
+) {
+  const campaign = await findCampaignForOrg(orgId, campaignId);
   if (campaign.status !== "draft") throw new HttpError(409, "Leads can only be added while a campaign is a draft.");
-  const leads = Array.isArray(request.body?.leads) ? request.body.leads as Record<string, unknown>[] : [];
   if (!leads.length || leads.length > 500) throw new HttpError(400, "Upload between 1 and 500 leads per request.");
 
   const sanitized = leads.map((lead, index) => {
@@ -512,29 +531,38 @@ export async function addCampaignLeads(request: AuthenticatedRequest, response: 
   if (!importResult) {
     throw new Error("Lead import transaction completed without a result.");
   }
-  response.status(201).json({
+  return {
     inserted: importResult.inserted,
     duplicates: leads.length - importResult.inserted,
     total: importResult.total,
     suppressed: importResult.suppressed,
-  });
+  };
 }
 
-export async function launchCampaign(request: AuthenticatedRequest, response: Response) {
-  const campaign = await findCampaign(request);
+export async function addCampaignLeads(request: AuthenticatedRequest, response: Response) {
+  const leads = Array.isArray(request.body?.leads) ? request.body.leads as Record<string, unknown>[] : [];
+  const result = await addCampaignLeadsForOrg(ownerId(request), request.params.campaignId, leads);
+  response.status(201).json(result);
+}
+
+export async function launchCampaignForOrg(
+  orgId: string,
+  campaignId: string,
+  body: Record<string, unknown> = {},
+) {
+  const campaign = await findCampaignForOrg(orgId, campaignId);
   if (["scheduled", "running", "paused"].includes(campaign.status)) {
     const counts = await campaignCounts([campaign._id]);
-    response.json({ campaign: serializeCampaign(campaign, counts.get(campaign.id)) });
-    return;
+    return { campaign: serializeCampaign(campaign, counts.get(campaign.id)) };
   }
   if (campaign.status !== "draft") throw new HttpError(409, `A ${campaign.status} campaign cannot be launched.`);
   const callable = await CampaignLeadModel.countDocuments({ campaignId: campaign._id, status: "queued" });
   if (!callable) throw new HttpError(409, "Campaign has no callable leads after suppression checks.");
 
-  const mode = request.body?.mode === "schedule" ? "schedule" : "now";
+  const mode = body.mode === "schedule" ? "schedule" : "now";
   let scheduledAt: Date | null = null;
   if (mode === "schedule") {
-    scheduledAt = new Date(request.body?.scheduledAt);
+    scheduledAt = new Date(String(body.scheduledAt ?? ""));
     if (!Number.isFinite(scheduledAt.getTime())) throw new HttpError(400, "A valid scheduledAt timestamp is required.");
   }
   const now = new Date();
@@ -552,7 +580,15 @@ export async function launchCampaign(request: AuthenticatedRequest, response: Re
   );
   if (!launched) throw new HttpError(409, "The campaign changed before it could be launched. Refresh and retry.");
   const counts = await campaignCounts([launched._id]);
-  response.json({ campaign: serializeCampaign(launched, counts.get(launched.id)) });
+  return { campaign: serializeCampaign(launched, counts.get(launched.id)) };
+}
+
+export async function launchCampaign(request: AuthenticatedRequest, response: Response) {
+  response.json(await launchCampaignForOrg(
+    ownerId(request),
+    request.params.campaignId,
+    (request.body ?? {}) as Record<string, unknown>,
+  ));
 }
 
 export async function listCampaigns(request: AuthenticatedRequest, response: Response) {
@@ -1199,8 +1235,8 @@ export async function exportCampaignResultsCsv(request: AuthenticatedRequest, re
   response.end();
 }
 
-export async function pauseCampaign(request: AuthenticatedRequest, response: Response) {
-  const campaign = await findCampaign(request);
+export async function pauseCampaignForOrg(orgId: string, campaignId: string) {
+  const campaign = await findCampaignForOrg(orgId, campaignId);
   if (!new Set(["running", "scheduled"]).has(campaign.status)) throw new HttpError(409, "Only running or scheduled campaigns can be paused.");
   const paused = await CampaignModel.findOneAndUpdate(
     { _id: campaign._id, ownerId: campaign.ownerId, status: { $in: ["running", "scheduled"] } },
@@ -1209,11 +1245,15 @@ export async function pauseCampaign(request: AuthenticatedRequest, response: Res
   );
   if (!paused) throw new HttpError(409, "The campaign changed before it could be paused. Refresh and retry.");
   const counts = await campaignCounts([paused._id]);
-  response.json({ campaign: serializeCampaign(paused, counts.get(paused.id)) });
+  return { campaign: serializeCampaign(paused, counts.get(paused.id)) };
 }
 
-export async function resumeCampaign(request: AuthenticatedRequest, response: Response) {
-  const campaign = await findCampaign(request);
+export async function pauseCampaign(request: AuthenticatedRequest, response: Response) {
+  response.json(await pauseCampaignForOrg(ownerId(request), request.params.campaignId));
+}
+
+export async function resumeCampaignForOrg(orgId: string, campaignId: string) {
+  const campaign = await findCampaignForOrg(orgId, campaignId);
   if (campaign.status !== "paused") throw new HttpError(409, "Only paused campaigns can be resumed.");
   const now = new Date();
   const nextStatus = campaign.scheduledAt && campaign.scheduledAt > now ? "scheduled" : "running";
@@ -1229,14 +1269,17 @@ export async function resumeCampaign(request: AuthenticatedRequest, response: Re
   );
   if (!resumed) throw new HttpError(409, "The campaign changed before it could be resumed. Refresh and retry.");
   const counts = await campaignCounts([resumed._id]);
-  response.json({ campaign: serializeCampaign(resumed, counts.get(resumed.id)) });
+  return { campaign: serializeCampaign(resumed, counts.get(resumed.id)) };
 }
 
-export async function cancelCampaign(request: AuthenticatedRequest, response: Response) {
-  const campaign = await findCampaign(request);
+export async function resumeCampaign(request: AuthenticatedRequest, response: Response) {
+  response.json(await resumeCampaignForOrg(ownerId(request), request.params.campaignId));
+}
+
+export async function cancelCampaignForOrg(orgId: string, campaignId: string) {
+  const campaign = await findCampaignForOrg(orgId, campaignId);
   if (campaign.status === "completed") {
-    response.json({ campaign: serializeCampaign(campaign) });
-    return;
+    return { campaign: serializeCampaign(campaign) };
   }
 
   let cancelledAt = new Date();
@@ -1291,8 +1334,7 @@ export async function cancelCampaign(request: AuthenticatedRequest, response: Re
       if (!winner) throw new HttpError(404, "Campaign not found.");
       if (winner.status === "completed") {
         const counts = await campaignCounts([winner._id]);
-        response.json({ campaign: serializeCampaign(winner, counts.get(winner.id)) });
-        return;
+        return { campaign: serializeCampaign(winner, counts.get(winner.id)) };
       }
       const cancellationInProgress = winner.status === "paused" && Boolean(winner.cancellationRequestedAt);
       if (winner.status !== "cancelled" && !cancellationInProgress) {
@@ -1469,8 +1511,7 @@ export async function cancelCampaign(request: AuthenticatedRequest, response: Re
     if (!winner) throw new HttpError(404, "Campaign not found.");
     if (winner.status === "completed") {
       const counts = await campaignCounts([winner._id]);
-      response.json({ campaign: serializeCampaign(winner, counts.get(winner.id)) });
-      return;
+      return { campaign: serializeCampaign(winner, counts.get(winner.id)) };
     }
     throw new HttpError(409, "The campaign changed before cancellation could finish. Refresh and retry.");
   }
@@ -1488,7 +1529,11 @@ export async function cancelCampaign(request: AuthenticatedRequest, response: Re
     );
   }
   const counts = await campaignCounts([campaign._id]);
-  response.json({ campaign: serializeCampaign(persistedCampaign, counts.get(persistedCampaign.id)) });
+  return { campaign: serializeCampaign(persistedCampaign, counts.get(persistedCampaign.id)) };
+}
+
+export async function cancelCampaign(request: AuthenticatedRequest, response: Response) {
+  response.json(await cancelCampaignForOrg(ownerId(request), request.params.campaignId));
 }
 
 export async function listSuppressions(request: AuthenticatedRequest, response: Response) {

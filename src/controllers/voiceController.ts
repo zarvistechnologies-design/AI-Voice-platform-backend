@@ -102,6 +102,7 @@ import {
 } from "../services/phoneNumberMutationService.js";
 import { acquirePhoneNumberCallAdmission } from "../services/phoneNumberCallAdmissionService.js";
 import {
+  assertAgentModelsAllowed,
   defaultAgentModelStack,
   filterModelCatalogForAccess,
   normalizeAgentModels,
@@ -1024,18 +1025,12 @@ export async function createAgent(request: AuthenticatedRequest, response: Respo
   response.status(201).json({ agent });
 }
 
-export async function updateAgent(request: AuthenticatedRequest, response: Response) {
-  const userId = ownerId(request);
-  const agent = await findAgent(request);
-  const expectedVersion = Number(request.body.version);
-  if (
-    Number.isInteger(expectedVersion)
-    && expectedVersion > 0
-    && expectedVersion !== agent.version
-  ) {
-    throw new HttpError(409, "This agent was updated by another request. Refresh before saving again.");
-  }
-  const before = agentAuditSnapshot(agent);
+export async function updateVoiceAgentForOrg(
+  userId: string,
+  agent: VoiceAgentDocument,
+  body: Record<string, unknown>,
+  modelAccess?: WhiteLabelModelAccess,
+) {
   const fields = [
     "name",
     "team",
@@ -1055,8 +1050,8 @@ export async function updateAgent(request: AuthenticatedRequest, response: Respo
     "ttsModel",
   ] as const;
   for (const field of fields) {
-    if (typeof request.body[field] === "string") {
-      const value = request.body[field].trim();
+    if (typeof body[field] === "string") {
+      const value = body[field].trim();
       agent.set(
         field,
         field === "prompt" || field === "firstMessage"
@@ -1065,19 +1060,19 @@ export async function updateAgent(request: AuthenticatedRequest, response: Respo
       );
     }
   }
-  if (providerModels.includes(request.body.providerModel)) {
-    agent.providerModel = request.body.providerModel;
+  if (providerModels.includes(body.providerModel as typeof providerModels[number])) {
+    agent.providerModel = body.providerModel as typeof providerModels[number];
   }
-  if (typeof request.body.temperature === "number") {
-    agent.temperature = Math.min(2, Math.max(0, request.body.temperature));
+  if (typeof body.temperature === "number") {
+    agent.temperature = Math.min(2, Math.max(0, body.temperature));
   }
-  applyAdvancedAgentSettings(agent, request.body as Record<string, unknown>);
+  applyAdvancedAgentSettings(agent, body);
   if (agent.status === "Live" && agent.guidedSetup?.templateId) {
     assertGuidedIntegrationReady(agent.guidedSetup.integrationMode as GuidedIntegrationMode, agent.tools);
     assertManagedSetupReady(agent.guidedSetup.templateId, agent.guidedSetup.integrationMode as GuidedIntegrationMode, agent.tools);
   }
   assertStrictAutomaticLanguageSwitchingReady(agent);
-  normalizeAgentModels(agent as unknown as Record<string, unknown>, requestModelAccess(request));
+  normalizeAgentModels(agent as unknown as Record<string, unknown>, modelAccess);
   if (agent.pipelineMode === "realtime") {
     if (agent.realtimeProvider === "gemini") {
       agent.realtimeModel = normalizeGeminiRealtimeModel(agent.realtimeModel);
@@ -1085,10 +1080,12 @@ export async function updateAgent(request: AuthenticatedRequest, response: Respo
       agent.realtimeModel = normalizeOpenAIRealtimeModel(agent.realtimeModel);
     }
   }
-  if (agent.pipelineMode === 'pipeline' && agent.ttsProvider === 'elevenlabs') {
+  if (agent.pipelineMode === "pipeline" && agent.ttsProvider === "elevenlabs") {
     agent.voice = await ensureElevenLabsVoiceInstalled(agent.voice);
   }
-  assertWhiteLabelAgentModelAccess(request as WhiteLabelEntitledRequest, agent);
+  if (modelAccess) {
+    assertAgentModelsAllowed(modelAccess, agent);
+  }
   assertAgentPricingReady(agent);
   agent.version += 1;
   try {
@@ -1099,16 +1096,35 @@ export async function updateAgent(request: AuthenticatedRequest, response: Respo
     }
     throw error;
   }
-  await Promise.all([
-    invalidateDashboardCache(userId),
-    recordPostCommitAudit(request, {
-      action: "agent.updated",
-      resource: "agent",
-      resourceId: agent.id,
-      before,
-      after: agentAuditSnapshot(agent),
-    }),
-  ]);
+  await invalidateDashboardCache(userId);
+  return agent;
+}
+
+export async function updateAgent(request: AuthenticatedRequest, response: Response) {
+  const userId = ownerId(request);
+  const agent = await findAgent(request);
+  const expectedVersion = Number(request.body.version);
+  if (
+    Number.isInteger(expectedVersion)
+    && expectedVersion > 0
+    && expectedVersion !== agent.version
+  ) {
+    throw new HttpError(409, "This agent was updated by another request. Refresh before saving again.");
+  }
+  const before = agentAuditSnapshot(agent);
+  await updateVoiceAgentForOrg(
+    userId,
+    agent,
+    (request.body ?? {}) as Record<string, unknown>,
+    requestModelAccess(request),
+  );
+  await recordPostCommitAudit(request, {
+    action: "agent.updated",
+    resource: "agent",
+    resourceId: agent.id,
+    before,
+    after: agentAuditSnapshot(agent),
+  });
   response.json({
     agent,
     routingWarning: "",
@@ -1542,13 +1558,19 @@ export async function streamAgentRuntime(request: AuthenticatedRequest, response
   }
 }
 
-export async function createOutboundCall(request: AuthenticatedRequest, response: Response) {
-  const userId = ownerId(request);
+export async function createOutboundCallForOrg(
+  userId: string,
+  agent: VoiceAgentDocument,
+  input: {
+    phoneNumber: unknown;
+    phoneNumberId?: unknown;
+    metadata?: unknown;
+  },
+) {
   await assertCallCapacity(userId);
-  const agent = await findAgent(request);
   await assertAgentAvailable(agent, false);
-  const destination = requireE164(request.body.phoneNumber);
-  const requestedPhoneNumberId = cleanText(request.body.phoneNumberId);
+  const destination = requireE164(input.phoneNumber);
+  const requestedPhoneNumberId = cleanText(input.phoneNumberId);
   if (requestedPhoneNumberId && !isValidObjectId(requestedPhoneNumberId)) {
     throw new HttpError(400, "Valid phoneNumberId is required.");
   }
@@ -1579,15 +1601,13 @@ export async function createOutboundCall(request: AuthenticatedRequest, response
       throw new HttpError(409, "The selected outbound number changed. Refresh phone numbers before calling.");
     }
     const outboundTrunkId = lockedNumber.outboundTrunkId;
-    response
-      .status(202)
-      .json(await startOutboundCall(agent, userId, destination, lockedNumber.number, {
-        phoneNumberId: lockedNumber.id,
-        callAdmission,
-        telephonyProvider: lockedNumber.provider,
-        outboundTrunkId,
-        metadata: widgetMetadata(request.body.metadata),
-      }));
+    return await startOutboundCall(agent, userId, destination, lockedNumber.number, {
+      phoneNumberId: lockedNumber.id,
+      callAdmission,
+      telephonyProvider: lockedNumber.provider,
+      outboundTrunkId,
+      metadata: widgetMetadata(input.metadata),
+    });
   } finally {
     await callAdmission.release().catch((error) => {
       console.error(JSON.stringify({
@@ -1597,6 +1617,16 @@ export async function createOutboundCall(request: AuthenticatedRequest, response
       }));
     });
   }
+}
+
+export async function createOutboundCall(request: AuthenticatedRequest, response: Response) {
+  const userId = ownerId(request);
+  const agent = await findAgent(request);
+  response.status(202).json(await createOutboundCallForOrg(userId, agent, {
+    phoneNumber: request.body.phoneNumber,
+    phoneNumberId: request.body.phoneNumberId,
+    metadata: request.body.metadata,
+  }));
 }
 
 export async function previewVoice(request: AuthenticatedRequest, response: Response) {

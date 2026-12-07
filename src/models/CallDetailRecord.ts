@@ -169,6 +169,8 @@ const callDetailRecordSchema = new Schema(
       default: "",
     },
     structuredOutputError: { type: String, trim: true, default: "" },
+    customFields: { type: Schema.Types.Mixed, default: {} },
+    metadata: { type: Schema.Types.Mixed, default: {} },
     leadAnalysis: {
       temperature: {
         type: String,
