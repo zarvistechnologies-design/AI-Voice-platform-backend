@@ -19,6 +19,13 @@ export const errorHandler: ErrorRequestHandler = (error, request, response, _nex
     console.error(`[${requestId}] ${request.method} ${request.path}`, error);
   }
 
+  if (response.headersSent) {
+    if (!response.writableEnded) {
+      response.end();
+    }
+    return;
+  }
+
   response.status(statusCode).json({
     message,
     requestId,

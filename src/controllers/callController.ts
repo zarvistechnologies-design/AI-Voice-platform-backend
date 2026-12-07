@@ -820,21 +820,16 @@ export async function streamCallEvents(request: AuthenticatedRequest, response: 
 
   let closed = false;
   let emitTimer: ReturnType<typeof setTimeout> | null = null;
-  const callChanges = CallDetailRecordModel.watch(
-    [
-      {
-        $match: {
-          operationType: { $in: ["insert", "update", "replace"] },
-          ...fullDocumentMatch,
-        },
-      },
-    ],
-    { fullDocument: "updateLookup" },
-  );
+  let callChanges: ReturnType<typeof CallDetailRecordModel.watch> | null = null;
+
+  const safeWrite = (chunk: string) => {
+    if (!closed && !response.writableEnded && !response.destroyed) {
+      response.write(chunk);
+    }
+  };
 
   const emitChanged = () => {
-    if (closed) return;
-    response.write(`event: calls_changed\nid: ${Date.now()}\ndata: ${JSON.stringify({ changedAt: new Date().toISOString() })}\n\n`);
+    safeWrite(`event: calls_changed\nid: ${Date.now()}\ndata: ${JSON.stringify({ changedAt: new Date().toISOString() })}\n\n`);
   };
 
   const scheduleChanged = () => {
@@ -845,10 +840,8 @@ export async function streamCallEvents(request: AuthenticatedRequest, response: 
     }, 100);
   };
 
-  callChanges.on("change", scheduleChanged);
-
   const heartbeat = setInterval(() => {
-    if (!closed) response.write(`: keepalive ${Date.now()}\n\n`);
+    safeWrite(`: keepalive ${Date.now()}\n\n`);
   }, 30000);
   heartbeat.unref();
 
@@ -857,19 +850,38 @@ export async function streamCallEvents(request: AuthenticatedRequest, response: 
     closed = true;
     if (emitTimer) clearTimeout(emitTimer);
     clearInterval(heartbeat);
-    void callChanges.close().catch(() => undefined);
+    void callChanges?.close().catch(() => undefined);
   };
 
-  callChanges.on("error", (error) => {
-    if (!closed) {
-      response.write(`event: calls_error\ndata: ${JSON.stringify({ message: error.message })}\n\n`);
+  const handleWatchError = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!closed && !response.writableEnded) {
+      safeWrite(`event: calls_error\ndata: ${JSON.stringify({ message })}\n\n`);
       response.end();
     }
     close();
-  });
+  };
+
   request.on("close", close);
 
-  response.write(`event: ready\ndata: ${JSON.stringify({ connectedAt: new Date().toISOString() })}\n\n`);
+  try {
+    callChanges = CallDetailRecordModel.watch(
+      [
+        {
+          $match: {
+            operationType: { $in: ["insert", "update", "replace"] },
+            ...fullDocumentMatch,
+          },
+        },
+      ],
+      { fullDocument: "updateLookup" },
+    );
+    callChanges.on("change", scheduleChanged);
+    callChanges.on("error", handleWatchError);
+    safeWrite(`event: ready\ndata: ${JSON.stringify({ connectedAt: new Date().toISOString() })}\n\n`);
+  } catch (error) {
+    handleWatchError(error);
+  }
 }
 
 export async function getCall(request: AuthenticatedRequest, response: Response) {

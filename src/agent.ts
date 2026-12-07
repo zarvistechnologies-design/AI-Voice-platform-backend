@@ -127,7 +127,6 @@ import {
   isOpenAiGpt41Family,
   needsComplexVoiceReasoning,
   providerLatencyTransports,
-  realtimeEndSilenceMs,
   resolveGeminiVoiceThinking,
   resolveOpenAiVoiceReasoningEffort,
   resolvePipelineTurnStrategy,
@@ -187,6 +186,8 @@ const sarvamVoiceMaxTokens = 1000;
 const sarvamComplexVoiceMaxTokens = 2048;
 const lowLatencyPipelineVadSilenceMs = 150;
 const lowLatencyPipelineEndpointMs = 50;
+const lowLatencyRealtimeVadSilenceMs = 200;
+const lowLatencyGeminiSilenceMs = 300;
 const lowLatencyRealtimeMaxTokens = 800;
 const lowLatencyFluxEagerEotThreshold = 0.4;
 const lowLatencyFluxEotThreshold = 0.7;
@@ -573,7 +574,7 @@ function parseRuntime(ctx: JobContext): AgentRuntime {
       googleSheets: { ...defaultRuntime.googleSheets, ...(parsed.googleSheets ?? {}) },
       integrationReadProviders: Array.isArray(parsed.integrationReadProviders)
         ? parsed.integrationReadProviders.filter((id): id is typeof voiceReadIntegrationIds[number] =>
-            typeof id === "string" && voiceReadIntegrationIds.includes(id as typeof voiceReadIntegrationIds[number]))
+          typeof id === "string" && voiceReadIntegrationIds.includes(id as typeof voiceReadIntegrationIds[number]))
         : [],
     };
   } catch {
@@ -2154,12 +2155,9 @@ function runtimeTurnHandling(
 
 function realtimeSilenceDurationMs(runtime: AgentRuntime) {
   const endpointingMs = Math.round(endpointingDelays(runtime).minDelay);
-  return realtimeEndSilenceMs(
-    runtime.realtimeProvider,
-    endpointingMs,
-    runtime.behavior.endpointingMode === "fast" && runtime.backgroundNoise === "none"
-      && runtime.behavior.responseDelayMs === 0,
-  );
+  return runtime.realtimeProvider === "gemini"
+    ? Math.min(800, Math.max(lowLatencyGeminiSilenceMs, endpointingMs))
+    : Math.max(lowLatencyRealtimeVadSilenceMs, endpointingMs);
 }
 
 function createRealtimeSession(runtime: AgentRuntime) {
@@ -4987,19 +4985,18 @@ export default defineAgent({
         elapsedMs: Date.now() - jobStartedAt,
       }),
     );
-    const activePipelineVad = runtime.pipelineMode === "pipeline"
+    const pipelineVad = runtime.pipelineMode === "pipeline"
       ? vadForRuntime(
         runtime,
         ctx.proc.userData.vad,
         pipelineTurnStrategy(runtime, sarvamRealtimeSttAvailable),
       )
-      : undefined;
-    const amdVad = activePipelineVad ?? ctx.proc.userData.vad;
+      : ctx.proc.userData.vad;
     const session =
       runtime.pipelineMode === "pipeline"
         ? createPipelineSession(
           runtime,
-          activePipelineVad!,
+          pipelineVad!,
           sarvamRealtimeSttAvailable,
         )
         : createRealtimeSession(runtime);
@@ -5177,7 +5174,7 @@ export default defineAgent({
           agentTools,
           voicemailState,
           voicemailPolicy.enabled
-            ? (activeSession) => detectAnsweringMachine(activeSession, runtime, roomName, voicemailState, amdVad)
+            ? (activeSession) => detectAnsweringMachine(activeSession, runtime, roomName, voicemailState, pipelineVad)
             : undefined,
         ),
         room: ctx.room,

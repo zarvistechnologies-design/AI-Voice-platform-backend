@@ -858,6 +858,8 @@ export async function resolvePublicBrand(value: string, platformFallback = true)
   return valueToCache ?? (platformFallback ? defaultBrand(hostname) : null);
 }
 
+const allowedOriginCache = new Map<string, { expiresAt: number; allowed: boolean }>();
+
 export async function isAllowedWhiteLabelOrigin(origin: string) {
   if (!env.whiteLabelEnabled) return false;
   let url: URL;
@@ -879,25 +881,36 @@ export async function isAllowedWhiteLabelOrigin(origin: string) {
     return false;
   }
   if (isPlatformHostname(hostname)) return false;
+  const cached = allowedOriginCache.get(hostname);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.allowed;
+  }
   const domain = await WhiteLabelDomainModel.findOne({
     hostname,
     status: "active",
     kind: { $in: ["app", "api", "link"] },
   }).select("accountId brandId").lean();
-  if (!domain) return false;
-  const [account, brand] = await Promise.all([
-    WhiteLabelAccountModel.findOne({
-      _id: domain.accountId,
-      status: "active",
-      billingStatus: { $in: ["trialing", "active"] },
-    }).select("_id").lean(),
-    WhiteLabelBrandModel.findOne({
-      _id: domain.brandId,
-      accountId: domain.accountId,
-      status: "published",
-    }).select("_id").lean(),
-  ]);
-  return Boolean(account && brand);
+  let allowed = false;
+  if (domain) {
+    const [account, brand] = await Promise.all([
+      WhiteLabelAccountModel.findOne({
+        _id: domain.accountId,
+        status: "active",
+        billingStatus: { $in: ["trialing", "active"] },
+      }).select("_id").lean(),
+      WhiteLabelBrandModel.findOne({
+        _id: domain.brandId,
+        accountId: domain.accountId,
+        status: "published",
+      }).select("_id").lean(),
+    ]);
+    allowed = Boolean(account && brand);
+  }
+  if (allowedOriginCache.size > 2000) {
+    allowedOriginCache.clear();
+  }
+  allowedOriginCache.set(hostname, { expiresAt: Date.now() + HOSTNAME_CACHE_TTL_MS, allowed });
+  return allowed;
 }
 
 export async function productNameForOrganization(orgId: string, fallback = "Vozon") {

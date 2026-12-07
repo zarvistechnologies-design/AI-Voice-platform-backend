@@ -139,6 +139,13 @@ async function bootstrap() {
 
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
   process.once("SIGINT", () => void shutdown("SIGINT"));
+  process.on("unhandledRejection", (reason) => {
+    console.error("Unhandled promise rejection in backend process.", reason);
+  });
+  process.once("uncaughtException", (error) => {
+    console.error("Uncaught exception in backend process; shutting down.", error);
+    void shutdown("uncaughtException");
+  });
 }
 
 void bootstrap().catch(async (error) => {

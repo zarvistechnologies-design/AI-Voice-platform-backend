@@ -1436,47 +1436,27 @@ export async function streamAgentRuntime(request: AuthenticatedRequest, response
 
   let closed = false;
   let emitTimer: ReturnType<typeof setTimeout> | null = null;
-  const callChanges = CallDetailRecordModel.watch(
-    [
-      {
-        $match: {
-          operationType: { $in: ["insert", "update", "replace"] },
-          "fullDocument.ownerId": userId,
-          "fullDocument.agentId": agent._id,
-        },
-      },
-    ],
-    { fullDocument: "updateLookup" },
-  );
-  const agentChanges = VoiceAgentModel.watch([
-    { $match: { "documentKey._id": agent._id } },
-  ]);
-  const phoneChanges = PhoneNumberModel.watch(
-    [
-      {
-        $match: {
-          operationType: { $in: ["insert", "update", "replace", "delete"] },
-          $or: [
-            { "fullDocument.ownerId": userId },
-            { "fullDocumentBeforeChange.ownerId": userId },
-          ],
-        },
-      },
-    ],
-    { fullDocument: "updateLookup" },
-  );
+  let callChanges: ReturnType<typeof CallDetailRecordModel.watch> | null = null;
+  let agentChanges: ReturnType<typeof VoiceAgentModel.watch> | null = null;
+  let phoneChanges: ReturnType<typeof PhoneNumberModel.watch> | null = null;
+
+  const safeWrite = (chunk: string) => {
+    if (!closed && !response.writableEnded && !response.destroyed) {
+      response.write(chunk);
+    }
+  };
 
   const emitSnapshot = async () => {
-    if (closed) return;
+    if (closed || response.writableEnded || response.destroyed) return;
     const currentAgent = await VoiceAgentModel.findOne({ _id: agent._id, ownerId: userId });
     if (!currentAgent) {
-      response.write(`event: runtime_error\ndata: ${JSON.stringify({ message: "Voice agent no longer exists." })}\n\n`);
-      response.end();
+      safeWrite(`event: runtime_error\ndata: ${JSON.stringify({ message: "Voice agent no longer exists." })}\n\n`);
+      if (!response.writableEnded) response.end();
       return;
     }
     const snapshot = await getAgentRuntimeSnapshot(currentAgent);
     if (!closed) {
-      response.write(`event: runtime\nid: ${Date.now()}\ndata: ${JSON.stringify(snapshot)}\n\n`);
+      safeWrite(`event: runtime\nid: ${Date.now()}\ndata: ${JSON.stringify(snapshot)}\n\n`);
     }
   };
 
@@ -1485,21 +1465,15 @@ export async function streamAgentRuntime(request: AuthenticatedRequest, response
     emitTimer = setTimeout(() => {
       emitTimer = null;
       void emitSnapshot().catch((error) => {
-        if (!closed) {
-          response.write(`event: runtime_error\ndata: ${JSON.stringify({
-            message: error instanceof Error ? error.message : String(error),
-          })}\n\n`);
-        }
+        safeWrite(`event: runtime_error\ndata: ${JSON.stringify({
+          message: error instanceof Error ? error.message : String(error),
+        })}\n\n`);
       });
     }, 40);
   };
 
-  callChanges.on("change", scheduleSnapshot);
-  agentChanges.on("change", scheduleSnapshot);
-  phoneChanges.on("change", scheduleSnapshot);
-
   const heartbeat = setInterval(() => {
-    if (!closed) response.write(`: keepalive ${Date.now()}\n\n`);
+    safeWrite(`: keepalive ${Date.now()}\n\n`);
   }, 15000);
   heartbeat.unref();
 
@@ -1508,35 +1482,64 @@ export async function streamAgentRuntime(request: AuthenticatedRequest, response
     closed = true;
     if (emitTimer) clearTimeout(emitTimer);
     clearInterval(heartbeat);
-    void callChanges.close().catch(() => undefined);
-    void agentChanges.close().catch(() => undefined);
-    void phoneChanges.close().catch(() => undefined);
+    void callChanges?.close().catch(() => undefined);
+    void agentChanges?.close().catch(() => undefined);
+    void phoneChanges?.close().catch(() => undefined);
   };
 
-  callChanges.on("error", (error) => {
-    if (!closed) {
-      response.write(`event: runtime_error\ndata: ${JSON.stringify({ message: error.message })}\n\n`);
+  const handleWatchError = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!closed && !response.writableEnded) {
+      safeWrite(`event: runtime_error\ndata: ${JSON.stringify({ message })}\n\n`);
       response.end();
     }
     close();
-  });
-  agentChanges.on("error", (error) => {
-    if (!closed) {
-      response.write(`event: runtime_error\ndata: ${JSON.stringify({ message: error.message })}\n\n`);
-      response.end();
-    }
-    close();
-  });
-  phoneChanges.on("error", (error) => {
-    if (!closed) {
-      response.write(`event: runtime_error\ndata: ${JSON.stringify({ message: error.message })}\n\n`);
-      response.end();
-    }
-    close();
-  });
+  };
+
   request.on("close", close);
 
-  await emitSnapshot();
+  try {
+    callChanges = CallDetailRecordModel.watch(
+      [
+        {
+          $match: {
+            operationType: { $in: ["insert", "update", "replace"] },
+            "fullDocument.ownerId": userId,
+            "fullDocument.agentId": agent._id,
+          },
+        },
+      ],
+      { fullDocument: "updateLookup" },
+    );
+    agentChanges = VoiceAgentModel.watch([
+      { $match: { "documentKey._id": agent._id } },
+    ]);
+    phoneChanges = PhoneNumberModel.watch(
+      [
+        {
+          $match: {
+            operationType: { $in: ["insert", "update", "replace", "delete"] },
+            $or: [
+              { "fullDocument.ownerId": userId },
+              { "fullDocumentBeforeChange.ownerId": userId },
+            ],
+          },
+        },
+      ],
+      { fullDocument: "updateLookup" },
+    );
+
+    callChanges.on("change", scheduleSnapshot);
+    agentChanges.on("change", scheduleSnapshot);
+    phoneChanges.on("change", scheduleSnapshot);
+    callChanges.on("error", handleWatchError);
+    agentChanges.on("error", handleWatchError);
+    phoneChanges.on("error", handleWatchError);
+
+    await emitSnapshot();
+  } catch (error) {
+    handleWatchError(error);
+  }
 }
 
 export async function createOutboundCall(request: AuthenticatedRequest, response: Response) {

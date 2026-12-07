@@ -47,6 +47,10 @@ export async function connectDatabase(options: { autoIndex?: boolean } = {}) {
       // Production indexes are migrated explicitly before traffic is shifted.
       // This avoids every replica attempting index DDL during startup.
       autoIndex: options.autoIndex ?? env.nodeEnv !== "production",
+      maxPoolSize: 25,
+      minPoolSize: 2,
+      serverSelectionTimeoutMS: 8_000,
+      socketTimeoutMS: 45_000,
     });
     await connectionPromise;
     if (mongoose.connection.db) {
