@@ -130,6 +130,10 @@ export async function analyticsOverview(request: AuthenticatedRequest, response:
           value: { $sum: 1 },
         } },
       ],
+      activeAgents: [
+        { $match: { status: "active", agentId: { $ne: null } } },
+        { $group: { _id: "$agentId" } },
+      ],
       agentPerformance: [
         {
           $group: {
@@ -181,7 +185,7 @@ export async function analyticsOverview(request: AuthenticatedRequest, response:
       ],
     } },
   ]);
-  const { summaryRows, timeSeries, statusBreakdown, directionBreakdown, sentimentBreakdown, hourlyActivity, durationBreakdown, agentPerformance, providerUsage } = facets;
+  const { summaryRows, timeSeries, statusBreakdown, directionBreakdown, sentimentBreakdown, hourlyActivity, durationBreakdown, activeAgents, agentPerformance, providerUsage } = facets;
   const hourly = new Map<number, { calls: number; completed: number }>(
     hourlyActivity.map((row: { _id: number; calls: number; completed: number }) => [row._id, row]),
   );
@@ -221,6 +225,7 @@ export async function analyticsOverview(request: AuthenticatedRequest, response:
       completed: hourly.get(hour)?.completed ?? 0,
     })),
     durationBreakdown: durationBreakdown.map((item: { _id: string; value: number }) => ({ label: item._id, value: item.value })),
+    activeAgentIds: activeAgents.map((item: { _id: Types.ObjectId }) => String(item._id)),
     agentPerformance,
     providerUsage: providerUsage.map((item: { _id: { llm: string; stt: string; tts: string }; calls: number; llmTokens: number; sttSeconds: number; ttsCharacters: number }) => ({ providers: item._id, calls: item.calls, llmTokens: item.llmTokens, sttSeconds: item.sttSeconds, ttsCharacters: item.ttsCharacters })),
   });
