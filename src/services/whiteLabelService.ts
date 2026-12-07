@@ -22,6 +22,7 @@ import { HttpError } from "../utils/httpError.js";
 import { readWhiteLabelResendKey } from "./whiteLabelResendKey.js";
 import {
   effectiveWhiteLabelModelAccess,
+  sanitizeWhiteLabelModelAccess,
   type WhiteLabelModelAccess,
 } from "./whiteLabelModelAccessService.js";
 
@@ -287,9 +288,11 @@ export function publicPlanSnapshot(
     allowances: compact(object.allowances),
     limits: compact(object.limits),
     features: compact(object.features),
-    modelAccess: effectiveWhiteLabelModelAccess(
-      object.modelAccess as WhiteLabelModelAccess | undefined,
-      accountModelAccess,
+    modelAccess: sanitizeWhiteLabelModelAccess(
+      effectiveWhiteLabelModelAccess(
+        object.modelAccess as WhiteLabelModelAccess | undefined,
+        accountModelAccess,
+      ),
     ),
   };
 }

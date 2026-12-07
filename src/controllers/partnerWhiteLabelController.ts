@@ -41,6 +41,7 @@ import {
 import {
   assertWhiteLabelModelAccessSubset,
   parseWhiteLabelModelAccess,
+  sanitizeWhiteLabelModelAccess,
   whiteLabelModelCatalogForAccess,
   type WhiteLabelModelAccess,
 } from "../services/whiteLabelModelAccessService.js";
@@ -196,7 +197,7 @@ function applyCustomerSnapshotOverrides(
     },
     modelAccess: own(body, "modelAccess")
       ? parseWhiteLabelModelAccess(body.modelAccess, { optional: true })
-      : base.modelAccess,
+      : sanitizeWhiteLabelModelAccess(base.modelAccess),
   };
 
   if (next.limits.agents > account.limits!.agentsPerCustomer) throw new HttpError(409, "Customer agent limit exceeds the platform contract.");
@@ -291,7 +292,7 @@ function parseBrandInput(value: unknown, current?: Record<string, unknown>) {
   };
 }
 
-function parsePlanInput(value: unknown) {
+function parsePlanInput(value: unknown, options: { pruneUnknownModels?: boolean } = {}) {
   const input = (value ?? {}) as Record<string, unknown>;
   const price = (input.price ?? {}) as Record<string, unknown>;
   const usage = (input.usagePricing ?? {}) as Record<string, unknown>;
@@ -358,7 +359,10 @@ function parsePlanInput(value: unknown) {
       advancedAnalytics: bool("advancedAnalytics", false),
       teamAccess: bool("teamAccess", true),
     },
-    modelAccess: parseWhiteLabelModelAccess(input.modelAccess, { optional: true }),
+    modelAccess: parseWhiteLabelModelAccess(input.modelAccess, {
+      optional: true,
+      pruneUnknown: options.pruneUnknownModels,
+    }),
   };
 }
 
@@ -415,14 +419,25 @@ export async function partnerWhiteLabelOverview(request: AuthenticatedRequest, r
     OrganizationModel.countDocuments({ whiteLabelAccountId: account._id }),
     WhiteLabelSubscriptionModel.countDocuments({ accountId: account._id, status: { $in: ["trialing", "active", "past_due", "paused"] } }),
   ]);
+  const accountData = account.toObject();
+  if (accountData.modelAccess) {
+    accountData.modelAccess = sanitizeWhiteLabelModelAccess(accountData.modelAccess);
+  }
+  const sanitizedPlans = plans.map((planDoc) => {
+    const planObj = planDoc.toObject();
+    if (planObj.modelAccess) {
+      planObj.modelAccess = sanitizeWhiteLabelModelAccess(planObj.modelAccess);
+    }
+    return planObj;
+  });
   response.json({
-    account,
+    account: accountData,
     brands,
     domains,
-    plans,
+    plans: sanitizedPlans,
     metrics: { customerCount, activeSubscriptions },
     modelAccessCatalog: whiteLabelModelCatalogForAccess(
-      account.modelAccess as WhiteLabelModelAccess | undefined,
+      accountData.modelAccess as WhiteLabelModelAccess | undefined,
     ),
   });
 }
@@ -843,7 +858,7 @@ export async function updatePartnerPlan(request: AuthenticatedRequest, response:
     ...((patch.modelAccess !== undefined || current.modelAccess)
       ? { modelAccess: mergeSection("modelAccess") }
       : {}),
-  });
+  }, { pruneUnknownModels: patch.modelAccess === undefined });
   verifyPlanAgainstAccount(parsed, account);
   const before = plan.toObject();
   plan.set(parsed);
@@ -863,7 +878,7 @@ export async function publishPartnerPlan(request: AuthenticatedRequest, response
   const plan = await WhiteLabelPlanModel.findOne({ _id: request.params.planId, accountId: account._id });
   if (!plan) throw new HttpError(404, "Plan not found.");
   if (plan.status !== "draft") throw new HttpError(409, "Only draft plans can be published.");
-  const parsed = parsePlanInput(plan.toObject());
+  const parsed = parsePlanInput(plan.toObject(), { pruneUnknownModels: true });
   verifyPlanAgainstAccount(parsed, account);
   plan.status = "published";
   plan.publishedAt = new Date();
@@ -892,6 +907,9 @@ export async function revisePartnerPlan(request: AuthenticatedRequest, response:
   delete sourceObject.updatedAt;
   delete sourceObject.publishedAt;
   delete sourceObject.archivedAt;
+  if (sourceObject.modelAccess) {
+    sourceObject.modelAccess = sanitizeWhiteLabelModelAccess(sourceObject.modelAccess);
+  }
   const plan = await WhiteLabelPlanModel.create({
     ...sourceObject,
     version: (newest?.version ?? source.version) + 1,
@@ -1020,12 +1038,12 @@ export async function getPartnerCustomerBilling(request: AuthenticatedRequest, r
       usagePricing: subscription.usagePricingSnapshot,
       limits: subscription.limitsSnapshot,
       features: subscription.featuresSnapshot,
-      modelAccess: subscription.modelAccessSnapshot,
+      modelAccess: sanitizeWhiteLabelModelAccess(subscription.modelAccessSnapshot),
     },
     accountCeilings: {
       limits: account.limits,
       entitlements: account.entitlements,
-      modelAccess: account.modelAccess,
+      modelAccess: sanitizeWhiteLabelModelAccess(account.modelAccess),
     },
     planRecord: assignedPlan ? { status: assignedPlan.status, currency: assignedPlan.price?.currency } : null,
     wallet: { balanceCredits: wallet.balanceCredits, currency: wallet.currency },
@@ -1181,7 +1199,7 @@ export async function provisionPartnerCustomer(request: AuthenticatedRequest, re
   ]);
   if (!brand) throw new HttpError(404, "Published brand not found.");
   if (!plan) throw new HttpError(404, "Published plan not found.");
-  verifyPlanAgainstAccount(parsePlanInput(plan.toObject()), account);
+  verifyPlanAgainstAccount(parsePlanInput(plan.toObject(), { pruneUnknownModels: true }), account);
   const activeDomain = await WhiteLabelDomainModel.findOne({
     accountId: account._id,
     brandId: brand._id,
@@ -1542,7 +1560,7 @@ export async function updatePartnerCustomerPlan(request: AuthenticatedRequest, r
   const plan = await WhiteLabelPlanModel.findOne({ _id: planId, accountId: account._id, status: "published" });
   if (!subscription) throw new HttpError(404, "Customer subscription not found.");
   if (!plan) throw new HttpError(404, "Published plan not found.");
-  verifyPlanAgainstAccount(parsePlanInput(plan.toObject()), account);
+  verifyPlanAgainstAccount(parsePlanInput(plan.toObject(), { pruneUnknownModels: true }), account);
 
   const currentCurrency = String((subscription.priceSnapshot as Record<string, unknown>)?.currency ?? "USD").toUpperCase();
   const nextCurrency = String(plan.price!.currency).toUpperCase();
@@ -1752,7 +1770,7 @@ export async function updatePartnerCustomerConfig(request: AuthenticatedRequest,
     : null;
   if (planChanged) {
     if (!targetPlan) throw new HttpError(404, "Published plan not found.");
-    verifyPlanAgainstAccount(parsePlanInput(targetPlan.toObject()), account);
+    verifyPlanAgainstAccount(parsePlanInput(targetPlan.toObject(), { pruneUnknownModels: true }), account);
   }
 
   const baseSnapshots = targetPlan

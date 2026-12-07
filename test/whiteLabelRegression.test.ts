@@ -13,8 +13,15 @@ import { organizationMatchesRequestDomain } from "../src/middleware/auth.js";
 import {
   assertAgentModelsAllowed,
   assertWhiteLabelModelAccessSubset,
+  defaultAgentModelStack,
   filterModelCatalogForAccess,
+  normalizeAgentModels,
+  parseWhiteLabelModelAccess,
+  sanitizeWhiteLabelModelAccess,
 } from "../src/services/whiteLabelModelAccessService.js";
+import { VoiceAgentModel } from "../src/models/VoiceAgent.js";
+import { getAgent, listAgents } from "../src/controllers/voiceController.js";
+import { configuredModelCatalogSnapshot } from "../src/services/modelCatalog.js";
 import {
   calculateWhiteLabelPartnerInvoice,
   ensureWhiteLabelPartnerInvoice,
@@ -1429,5 +1436,239 @@ test("white-label callback, recharge, and balance-alert emails use partner verif
     env.resendApiKey = prevResendKey;
     env.emailUser = prevEmailUser;
     env.emailPass = prevEmailPass;
+  }
+});
+
+test("retired STT/LLM/TTS models like sarvam:bulbul:v2 migrate or prune cleanly instead of failing white-label saves", () => {
+  const snapshot = configuredModelCatalogSnapshot().value as Record<string, Array<{ provider: string; configured: boolean }>>;
+  const restore: Array<{ entry: { configured: boolean }; previous: boolean }> = [];
+  for (const section of ["realtime", "llm", "stt", "tts"]) {
+    for (const entry of snapshot[section] ?? []) {
+      if (entry.provider === "openai" || entry.provider === "sarvam") {
+        restore.push({ entry, previous: entry.configured });
+        entry.configured = true;
+      }
+    }
+  }
+  try {
+
+    const migrated = parseWhiteLabelModelAccess({
+      stt: ["cartesia:ink-whisper"],
+      llm: ["sarvam:sarvam-m", "openai:gpt-4", "openai:gpt-4.1-mini"],
+      tts: ["sarvam:bulbul:v2", "sarvam:bulbul:v3"],
+    });
+    assert.deepEqual(migrated, {
+      stt: [],
+      llm: ["sarvam:sarvam-105b-conversations", "openai:gpt-4.1-mini"],
+      tts: ["sarvam:bulbul:v3"],
+    });
+
+    // Truly invalid custom typos are still rejected on explicit input,
+    // while sanitizeWhiteLabelModelAccess prunes any unconfigured/unknown keys on stored docs.
+    assert.throws(
+      () => parseWhiteLabelModelAccess({ stt: [], llm: [], tts: ["sarvam:nonexistent-model"] }),
+      /Unknown or unconfigured TTS model/,
+    );
+    assert.deepEqual(
+      sanitizeWhiteLabelModelAccess({ stt: ["unconfigured:stt"], llm: ["openai:gpt-4o-realtime-preview"], tts: ["sarvam:bulbul:v2"] }),
+      { stt: [], llm: ["openai:gpt-realtime-2.1"], tts: ["sarvam:bulbul:v3"] },
+    );
+
+    const ceiling = {
+      stt: ["sarvam:saaras:v3"],
+      llm: ["openai:gpt-4.1-mini"],
+      tts: ["sarvam:bulbul:v3"],
+    };
+    assert.doesNotThrow(() =>
+      assertWhiteLabelModelAccessSubset(
+        { stt: ["sarvam:saaras:v3"], llm: ["openai:gpt-4"], tts: ["sarvam:bulbul:v2"] },
+        ceiling,
+      ),
+    );
+    assert.doesNotThrow(() =>
+      assertAgentModelsAllowed(ceiling, {
+        pipelineMode: "pipeline",
+        sttProvider: "sarvam",
+        sttModel: "saaras:v3",
+        llmProvider: "openai",
+        llmModel: "gpt-4.1-mini",
+        ttsProvider: "sarvam",
+        ttsModel: "bulbul:v2",
+      }),
+    );
+
+    const filtered = filterModelCatalogForAccess(
+      {
+        realtime: [],
+        llm: [{ provider: "openai", models: ["gpt-4.1-mini"] }],
+        stt: [{ provider: "sarvam", models: ["saaras:v3"] }],
+        tts: [{ provider: "sarvam", models: ["bulbul:v3"] }],
+      },
+      { stt: ["sarvam:saaras:v3"], llm: ["openai:gpt-4.1-mini"], tts: ["sarvam:bulbul:v2"] },
+    );
+    assert.deepEqual(filtered.tts, [{ provider: "sarvam", models: ["bulbul:v3"] }]);
+
+    // Existing customer subscriptions that still hold legacy keys in MongoDB
+    // allow active replacements for agents and resolve a valid default stack.
+    const legacySnapshot = {
+      stt: ["sarvam:saaras:v3"],
+      llm: ["openai:gpt-4"],
+      tts: ["sarvam:bulbul:v2"],
+    };
+    assert.doesNotThrow(() =>
+      assertAgentModelsAllowed(legacySnapshot, {
+        pipelineMode: "pipeline",
+        sttProvider: "sarvam",
+        sttModel: "saaras:v3",
+        llmProvider: "openai",
+        llmModel: "gpt-4.1-mini",
+        ttsProvider: "sarvam",
+        ttsModel: "bulbul:v3",
+      }),
+    );
+    const defaultStack = defaultAgentModelStack(legacySnapshot);
+    assert.equal(defaultStack.ttsModel, "bulbul:v3");
+    assert.equal(defaultStack.llmModel, "gpt-4.1-mini");
+
+    // Existing saved agents with retired/shutdown models normalize to active replacements
+    // and adapt to the white-label customer's allowed plan models.
+    const savedLegacyAgent = normalizeAgentModels(
+      {
+        pipelineMode: "pipeline",
+        realtimeProvider: "openai",
+        realtimeModel: "gpt-4o-realtime-preview",
+        sttProvider: "cartesia",
+        sttModel: "ink-whisper",
+        llmProvider: "sarvam",
+        llmModel: "sarvam-m",
+        ttsProvider: "sarvam",
+        ttsModel: "bulbul:v2",
+      },
+      {
+        stt: ["cartesia:ink-2"],
+        llm: ["sarvam:sarvam-105b-conversations", "openai:gpt-realtime-2.1"],
+        tts: ["sarvam:bulbul:v4"],
+      },
+    );
+    assert.equal(savedLegacyAgent.realtimeModel, "gpt-realtime-2.1");
+    assert.equal(savedLegacyAgent.sttModel, "ink-2");
+    assert.equal(savedLegacyAgent.llmModel, "sarvam-105b-conversations");
+    assert.equal(savedLegacyAgent.ttsProvider, "sarvam");
+    assert.equal(savedLegacyAgent.ttsModel, "bulbul:v4");
+
+    const switchedProviderAgent = normalizeAgentModels(
+      {
+        pipelineMode: "pipeline",
+        realtimeProvider: "gemini",
+        realtimeModel: "models/gemini-2.0-flash-live-001",
+        sttProvider: "cartesia",
+        sttModel: "ink-whisper",
+        llmProvider: "openai",
+        llmModel: "gpt-4",
+        ttsProvider: "sarvam",
+        ttsModel: "bulbul:v2",
+      },
+      {
+        stt: ["cartesia:ink-2"],
+        llm: ["openai:gpt-4.1-mini", "gemini:gemini-3.1-flash-live-preview"],
+        tts: ["openai:gpt-4o-mini-tts"],
+      },
+    );
+    assert.equal(switchedProviderAgent.realtimeModel, "gemini-3.1-flash-live-preview");
+    assert.equal(switchedProviderAgent.llmModel, "gpt-4.1-mini");
+    assert.equal(switchedProviderAgent.ttsProvider, "openai");
+    assert.equal(switchedProviderAgent.ttsModel, "gpt-4o-mini-tts");
+    assert.doesNotThrow(() =>
+      assertAgentModelsAllowed(
+        {
+          stt: ["cartesia:ink-2"],
+          llm: ["openai:gpt-4.1-mini", "gemini:gemini-3.1-flash-live-preview"],
+          tts: ["openai:gpt-4o-mini-tts"],
+        },
+        switchedProviderAgent,
+      ),
+    );
+  } finally {
+    for (const item of restore) {
+      item.entry.configured = item.previous;
+    }
+  }
+});
+
+test("existing white-label agent read endpoints never return retired or shutdown models", async () => {
+  const originalFind = VoiceAgentModel.find;
+  const originalFindOne = VoiceAgentModel.findOne;
+  const agentId = new mongoose.Types.ObjectId().toString();
+  const orgId = new mongoose.Types.ObjectId().toString();
+  const legacyDoc = {
+    _id: agentId,
+    ownerId: orgId,
+    name: "Existing Customer Agent",
+    pipelineMode: "pipeline",
+    realtimeProvider: "openai",
+    realtimeModel: "gpt-4o-realtime-preview",
+    sttProvider: "cartesia",
+    sttModel: "ink-whisper",
+    llmProvider: "openai",
+    llmModel: "gpt-4",
+    ttsProvider: "sarvam",
+    ttsModel: "bulbul:v2",
+  };
+  const subscriptionAccess = {
+    stt: ["cartesia:ink-2"],
+    llm: ["openai:gpt-4.1-mini", "openai:gpt-realtime-2.1"],
+    tts: ["sarvam:bulbul:v3"],
+  };
+
+  try {
+    (VoiceAgentModel as unknown as Record<string, unknown>).find = () => ({
+      sort: async () => [{ ...legacyDoc }],
+    });
+    (VoiceAgentModel as unknown as Record<string, unknown>).findOne = async () => ({ ...legacyDoc });
+
+    const createReq = () =>
+      ({
+        params: { agentId },
+        query: {},
+        user: { id: "user-1", role: "owner", email: "user@brand.example", name: "User" },
+        organization: { id: orgId, name: "Org", slug: "org" },
+        whiteLabelSubscription: {
+          id: "sub-1",
+          status: "active",
+          billingType: "subscription",
+          billingMode: "retail",
+          limits: {},
+          features: {},
+          allowances: {},
+          usagePricing: {},
+          modelAccess: subscriptionAccess,
+        },
+      }) as unknown as Parameters<typeof getAgent>[0];
+
+    let listedPayload: { agents: Array<Record<string, unknown>> } | undefined;
+    await listAgents(createReq(), {
+      json(body: { agents: Array<Record<string, unknown>> }) {
+        listedPayload = body;
+      },
+    } as unknown as Parameters<typeof listAgents>[1]);
+    assert.equal(listedPayload?.agents.length, 1);
+    assert.equal(listedPayload?.agents[0].ttsModel, "bulbul:v3");
+    assert.equal(listedPayload?.agents[0].llmModel, "gpt-4.1-mini");
+    assert.equal(listedPayload?.agents[0].sttModel, "ink-2");
+    assert.equal(listedPayload?.agents[0].realtimeModel, "gpt-realtime-2.1");
+
+    let getPayload: { agent: Record<string, unknown> } | undefined;
+    await getAgent(createReq(), {
+      json(body: { agent: Record<string, unknown> }) {
+        getPayload = body;
+      },
+    } as unknown as Parameters<typeof getAgent>[1]);
+    assert.equal(getPayload?.agent.ttsModel, "bulbul:v3");
+    assert.equal(getPayload?.agent.llmModel, "gpt-4.1-mini");
+    assert.equal(getPayload?.agent.sttModel, "ink-2");
+    assert.equal(getPayload?.agent.realtimeModel, "gpt-realtime-2.1");
+  } finally {
+    (VoiceAgentModel as unknown as Record<string, unknown>).find = originalFind;
+    (VoiceAgentModel as unknown as Record<string, unknown>).findOne = originalFindOne;
   }
 });

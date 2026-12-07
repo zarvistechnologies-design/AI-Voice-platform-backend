@@ -24,6 +24,7 @@ import { HttpError } from "../utils/httpError.js";
 import {
   fullWhiteLabelModelAccess,
   parseWhiteLabelModelAccess,
+  sanitizeWhiteLabelModelAccess,
   whiteLabelModelCatalog,
 } from "../services/whiteLabelModelAccessService.js";
 
@@ -346,11 +347,22 @@ export async function getWhiteLabelAccount(request: AuthenticatedRequest, respon
       { $group: { _id: "$status", count: { $sum: 1 } } },
     ]),
   ]);
+  const accountData = account.toObject();
+  if (accountData.modelAccess) {
+    accountData.modelAccess = sanitizeWhiteLabelModelAccess(accountData.modelAccess);
+  }
+  const sanitizedPlans = plans.map((planDoc) => {
+    const planObj = planDoc.toObject();
+    if (planObj.modelAccess) {
+      planObj.modelAccess = sanitizeWhiteLabelModelAccess(planObj.modelAccess);
+    }
+    return planObj;
+  });
   response.json({
-    account,
+    account: accountData,
     brands,
     domains,
-    plans,
+    plans: sanitizedPlans,
     customerCount,
     subscriptions,
     modelAccessCatalog: whiteLabelModelCatalog(),

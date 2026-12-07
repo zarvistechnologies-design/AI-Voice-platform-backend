@@ -104,6 +104,7 @@ import { acquirePhoneNumberCallAdmission } from "../services/phoneNumberCallAdmi
 import {
   defaultAgentModelStack,
   filterModelCatalogForAccess,
+  normalizeAgentModels,
   type WhiteLabelModelAccess,
 } from "../services/whiteLabelModelAccessService.js";
 import { assertGuidedIntegrationReady, buildGuidedAgent, guidedAgentTemplates, type GuidedIntegrationMode } from "../services/guidedAgentTemplates.js";
@@ -933,6 +934,7 @@ export async function getVoiceConfig(request: AuthenticatedRequest, response: Re
 
 export async function listAgents(request: AuthenticatedRequest, response: Response) {
   const userId = ownerId(request);
+  const access = requestModelAccess(request);
   const summaryOnly = request.query.view === "summary";
   const findAgents = () => {
     const query = VoiceAgentModel.find({ ownerId: userId }).sort({ createdAt: 1 });
@@ -941,10 +943,14 @@ export async function listAgents(request: AuthenticatedRequest, response: Respon
   const loadAgents = async () => {
     let agents = await findAgents();
     if (agents.length === 0) {
-      await ensureStarterAgent(userId, requestModelAccess(request));
+      await ensureStarterAgent(userId, access);
       agents = await findAgents();
     }
-    return { agents };
+    return {
+      agents: summaryOnly
+        ? agents
+        : agents.map((agent) => normalizeAgentModels(agent as unknown as Record<string, unknown>, access)),
+    };
   };
   response.json(
     summaryOnly
@@ -954,16 +960,23 @@ export async function listAgents(request: AuthenticatedRequest, response: Respon
 }
 
 export async function getAgent(request: AuthenticatedRequest, response: Response) {
-  response.json({ agent: await findAgent(request) });
+  const agent = await findAgent(request);
+  response.json({
+    agent: normalizeAgentModels(agent as unknown as Record<string, unknown>, requestModelAccess(request)),
+  });
 }
 
 export async function getAgentDashboard(request: AuthenticatedRequest, response: Response) {
   const userId = ownerId(request);
+  const access = requestModelAccess(request);
   const [agent, config] = await Promise.all([
     findAgent(request),
     cachedDashboardVoiceConfig(userId),
   ]);
-  response.json({ agent, config: filterVoiceConfigForRequest(request, config) });
+  response.json({
+    agent: normalizeAgentModels(agent as unknown as Record<string, unknown>, access),
+    config: filterVoiceConfigForRequest(request, config),
+  });
 }
 
 export async function createAgent(request: AuthenticatedRequest, response: Response) {
@@ -998,6 +1011,7 @@ export async function createAgent(request: AuthenticatedRequest, response: Respo
     firstMessage: cleanText(request.body.firstMessage, "Hello, how can I help today?"),
     tools: [],
   };
+  normalizeAgentModels(agentInput, requestModelAccess(request));
   assertWhiteLabelAgentModelAccess(request as WhiteLabelEntitledRequest, agentInput);
   const agent = await VoiceAgentModel.create(agentInput);
   await invalidateDashboardCache(userId);
@@ -1063,6 +1077,7 @@ export async function updateAgent(request: AuthenticatedRequest, response: Respo
     assertManagedSetupReady(agent.guidedSetup.templateId, agent.guidedSetup.integrationMode as GuidedIntegrationMode, agent.tools);
   }
   assertStrictAutomaticLanguageSwitchingReady(agent);
+  normalizeAgentModels(agent as unknown as Record<string, unknown>, requestModelAccess(request));
   if (agent.pipelineMode === "realtime") {
     if (agent.realtimeProvider === "gemini") {
       agent.realtimeModel = normalizeGeminiRealtimeModel(agent.realtimeModel);
@@ -1102,17 +1117,18 @@ export async function updateAgent(request: AuthenticatedRequest, response: Respo
 
 export async function getDashboardBootstrap(request: AuthenticatedRequest, response: Response) {
   const userId = ownerId(request);
+  const access = requestModelAccess(request);
   const [initialAgents, config] = await Promise.all([
     VoiceAgentModel.find({ ownerId: userId }).sort({ createdAt: 1 }),
     cachedDashboardVoiceConfig(userId),
   ]);
   let agents = initialAgents;
   if (agents.length === 0) {
-    await ensureStarterAgent(userId, requestModelAccess(request));
+    await ensureStarterAgent(userId, access);
     agents = await VoiceAgentModel.find({ ownerId: userId }).sort({ createdAt: 1 });
   }
   response.json({
-    agents,
+    agents: agents.map((agent) => normalizeAgentModels(agent as unknown as Record<string, unknown>, access)),
     config: filterVoiceConfigForRequest(request, config),
     templates: guidedAgentTemplates,
   });
@@ -1173,6 +1189,7 @@ export async function cloneAgent(request: AuthenticatedRequest, response: Respon
     version: 1,
     latencyMetrics: undefined,
   };
+  normalizeAgentModels(agentInput as Record<string, unknown>, requestModelAccess(request));
   assertWhiteLabelAgentModelAccess(request as WhiteLabelEntitledRequest, agentInput);
   const agent = await VoiceAgentModel.create(agentInput);
   await invalidateDashboardCache(userId);
