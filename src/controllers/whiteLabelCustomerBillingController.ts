@@ -11,8 +11,14 @@ import { WhiteLabelCustomerInvoiceModel } from "../models/WhiteLabelCustomerInvo
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
 import { WhiteLabelRechargeOrderModel } from "../models/WhiteLabelRechargeOrder.js";
 import { WhiteLabelAccountModel } from "../models/WhiteLabelAccount.js";
+import { WhiteLabelPlanModel } from "../models/WhiteLabelPlan.js";
+import { PlatformAuditLogModel } from "../models/PlatformAuditLog.js";
 import { razorpayConfigured, razorpayRequest } from "../services/razorpayService.js";
+import { recordCreditTopUp } from "../services/billingService.js";
+import { publicPlanSnapshot } from "../services/whiteLabelService.js";
+import type { WhiteLabelModelAccess } from "../services/whiteLabelModelAccessService.js";
 import {
+  calculateWhiteLabelCustomerInvoice,
   effectiveCustomerBillingMode,
   razorpayOrderForWhiteLabelCustomer,
   resolveCredentialsForCustomerOrg,
@@ -140,6 +146,252 @@ export async function verifyWhiteLabelRechargeCheckout(request: AuthenticatedReq
   if (!orderId || !paymentId || !signature) throw new HttpError(400, "Incomplete Razorpay payment response.");
   const recharge = await verifyWhiteLabelRecharge(orgId, orderId, paymentId, signature);
   response.json({ success: true, credits: recharge.credits, rechargeId: recharge.id });
+}
+
+function nextCycleEnd(start: Date, interval: string) {
+  const end = new Date(start);
+  if (interval === "year") end.setUTCFullYear(end.getUTCFullYear() + 1);
+  else end.setUTCMonth(end.getUTCMonth() + 1);
+  return end;
+}
+
+async function applyWhiteLabelPlanSwitch(input: {
+  orgId: string;
+  targetPlanId: string;
+  paymentProvider: "razorpay" | "internal";
+  idempotencyKey: string;
+  paidAt: Date;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+}) {
+  const subscription = await WhiteLabelSubscriptionModel.findOne({ orgId: input.orgId });
+  if (!subscription) throw new HttpError(404, "Customer subscription not found.");
+  const account = await WhiteLabelAccountModel.findById(subscription.accountId).lean();
+  if (!account) throw new HttpError(404, "White-label partner account not found.");
+  const targetPlan = await WhiteLabelPlanModel.findOne({
+    _id: input.targetPlanId,
+    accountId: subscription.accountId,
+    status: "published",
+  });
+  if (!targetPlan) throw new HttpError(404, "Selected plan is no longer available.");
+
+  const snapshots = publicPlanSnapshot(targetPlan, account.modelAccess as WhiteLabelModelAccess | undefined);
+  const price = snapshots.price as Record<string, unknown>;
+  const allowances = snapshots.allowances as Record<string, unknown>;
+  const beforePlanId = String(subscription.planId);
+
+  subscription.planId = targetPlan._id;
+  subscription.planKey = targetPlan.key;
+  subscription.planNameSnapshot = targetPlan.name;
+  subscription.planVersion = targetPlan.version;
+  subscription.status = "active";
+  subscription.priceSnapshot = snapshots.price;
+  subscription.usagePricingSnapshot = snapshots.usagePricing;
+  subscription.allowancesSnapshot = snapshots.allowances;
+  subscription.limitsSnapshot = snapshots.limits;
+  subscription.featuresSnapshot = snapshots.features;
+  subscription.modelAccessSnapshot = snapshots.modelAccess;
+  subscription.currentPeriodStart = input.paidAt;
+  subscription.currentPeriodEnd = nextCycleEnd(input.paidAt, String(price.interval ?? "month"));
+  subscription.lastPaymentAt = input.paidAt;
+  subscription.cancelAtPeriodEnd = false;
+  subscription.trialEndsAt = undefined;
+  subscription.pastDueAt = undefined;
+  subscription.graceEndsAt = undefined;
+  subscription.billingSuspendedAt = undefined;
+  await subscription.save();
+
+  const includedCredits = Math.max(0, Number(allowances.includedCredits ?? 0));
+  if (includedCredits > 0) {
+    await recordCreditTopUp({
+      orgId: input.orgId,
+      amountCredits: includedCredits,
+      paymentProvider: input.paymentProvider,
+      idempotencyKey: `${input.idempotencyKey}:allowance`,
+      description: `${targetPlan.name} v${targetPlan.version} included voice credits`,
+    });
+  }
+
+  await PlatformAuditLogModel.create({
+    actorType: "customer_user",
+    action: "white_label.customer_plan_switched",
+    resource: "white_label_subscription",
+    resourceId: subscription.id,
+    accountId: subscription.accountId,
+    targetOrgId: subscription.orgId,
+    before: { planId: beforePlanId },
+    after: {
+      planId: String(targetPlan._id),
+      planKey: targetPlan.key,
+      planVersion: targetPlan.version,
+      razorpayOrderId: input.razorpayOrderId ?? "",
+      razorpayPaymentId: input.razorpayPaymentId ?? "",
+    },
+  }).catch(() => {});
+
+  return { subscription, targetPlan };
+}
+
+export async function createWhiteLabelPlanCheckout(request: AuthenticatedRequest, response: Response) {
+  const orgId = activeWhiteLabelOrgId(request);
+  const targetPlanId = String(request.body.planId ?? "").trim();
+  if (!isValidObjectId(targetPlanId)) throw new HttpError(400, "A valid plan ID is required.");
+
+  const subscription = await WhiteLabelSubscriptionModel.findOne({ orgId });
+  if (!subscription) throw new HttpError(404, "No customer subscription found.");
+  const account = await WhiteLabelAccountModel.findById(subscription.accountId)
+    .select("+retailBilling.customKeySecretEncrypted +retailBilling.customWebhookSecretEncrypted")
+    .lean();
+  if (!account) throw new HttpError(404, "White-label partner account not found.");
+
+  const effectiveMode = effectiveCustomerBillingMode(account, subscription);
+  if (effectiveMode !== "retail" && effectiveMode !== "recharge") {
+    throw new HttpError(409, "Online Razorpay plan checkout is not enabled for this workspace.");
+  }
+
+  const allowedIds = new Set<string>([
+    String(subscription.planId),
+    ...(Array.isArray(subscription.availablePlanIds) ? subscription.availablePlanIds.map((pid) => String(pid)) : []),
+  ]);
+  if (!allowedIds.has(targetPlanId)) {
+    throw new HttpError(403, "This plan is not assigned to your workspace.");
+  }
+
+  const targetPlan = await WhiteLabelPlanModel.findOne({
+    _id: targetPlanId,
+    accountId: subscription.accountId,
+    status: "published",
+  }).lean();
+  if (!targetPlan) throw new HttpError(404, "Selected plan is not available.");
+
+  const currentCurrency = String(((subscription.priceSnapshot ?? {}) as Record<string, unknown>).currency ?? "INR").toUpperCase();
+  const planPrice = (targetPlan.price ?? {}) as Record<string, unknown>;
+  const targetCurrency = String(planPrice.currency ?? currentCurrency).toUpperCase() as "INR" | "USD";
+  if (targetCurrency !== currentCurrency) {
+    throw new HttpError(409, `This plan bills in ${targetCurrency}, which does not match your ${currentCurrency} wallet.`);
+  }
+
+  const isPermanent = planPrice.billingType === "permanent";
+  const recurringAmountMinor = isPermanent ? 0 : Math.max(0, Math.round(Number(planPrice.recurringAmountMinor ?? 0)));
+  const setupFeeMinor = isPermanent
+    ? Math.max(0, Math.round(Number(planPrice.setupFeeMinor ?? planPrice.recurringAmountMinor ?? 0)))
+    : Math.max(0, Math.round(Number(planPrice.setupFeeMinor ?? 0)));
+  const taxRateBps = Math.max(0, Number(account.retailBilling?.taxRateBps ?? 0));
+  const taxBehavior = (planPrice.taxBehavior as "exclusive" | "inclusive" | "unspecified" | undefined) ?? "exclusive";
+  const totals = calculateWhiteLabelCustomerInvoice({
+    recurringAmountMinor,
+    setupFeeMinor,
+    taxRateBps,
+    taxBehavior: taxBehavior === "unspecified" ? "exclusive" : taxBehavior,
+  });
+
+  if (totals.totalMinor <= 0) {
+    const { targetPlan: switched } = await applyWhiteLabelPlanSwitch({
+      orgId,
+      targetPlanId,
+      paymentProvider: "internal",
+      idempotencyKey: `white-label-plan-switch:free:${subscription.id}:${targetPlanId}:${Date.now()}`,
+      paidAt: new Date(),
+    });
+    response.json({ settled: true, planName: switched.name });
+    return;
+  }
+
+  const credentials = await resolveCredentialsForCustomerOrg(orgId);
+  const transferMode = account.retailBilling?.transferMode;
+  const linkedAccountId = String(account.retailBilling?.razorpayLinkedAccountId ?? "");
+  const transfers = (!credentials.isCustom && transferMode === "full_amount" && targetCurrency === "INR" && linkedAccountId)
+    ? [{
+        account: linkedAccountId,
+        amount: totals.totalMinor,
+        currency: "INR",
+        on_hold: 0,
+        notes: { whiteLabelAccountId: String(subscription.accountId), targetPlanId },
+      }]
+    : undefined;
+
+  const order = await razorpayRequest<WhiteLabelCustomerRazorpayOrder>("/orders", {
+    method: "POST",
+    credentials,
+    body: {
+      amount: totals.totalMinor,
+      currency: targetCurrency,
+      receipt: `wlp_${String(subscription._id).slice(-10)}_${Date.now().toString(36)}`.slice(0, 40),
+      partial_payment: false,
+      ...(transfers ? { transfers } : {}),
+      notes: {
+        kind: "white_label_plan_switch",
+        orgId,
+        whiteLabelAccountId: String(subscription.accountId),
+        whiteLabelSubscriptionId: String(subscription._id),
+        targetPlanId,
+        targetPlanKey: targetPlan.key,
+        targetPlanVersion: String(targetPlan.version ?? 1),
+      },
+    },
+  });
+
+  const brand = await WhiteLabelBrandModel.findById(subscription.brandId).select("branding.productName").lean();
+  response.status(201).json({
+    settled: false,
+    provider: "razorpay",
+    kind: "order",
+    keyId: credentials.keyId,
+    orderId: order.id,
+    amount: order.amount,
+    currency: targetCurrency,
+    name: brand?.branding?.productName ?? account.name,
+    description: `${targetPlan.name} (${isPermanent ? "One-time" : String(planPrice.interval ?? "month")})`,
+    prefill: { name: request.user?.name ?? "", email: request.user?.email ?? "" },
+    displayMode: "all",
+  });
+}
+
+export async function verifyWhiteLabelPlanCheckout(request: AuthenticatedRequest, response: Response) {
+  const orgId = activeWhiteLabelOrgId(request);
+  const orderId = String(request.body.razorpay_order_id ?? "");
+  const paymentId = String(request.body.razorpay_payment_id ?? "");
+  const signature = String(request.body.razorpay_signature ?? "");
+  if (!orderId || !paymentId || !signature) throw new HttpError(400, "Incomplete Razorpay payment response.");
+
+  const credentials = await resolveCredentialsForCustomerOrg(orgId);
+  verifyCheckoutSignatureWithSecret(orderId, paymentId, signature, credentials.keySecret);
+
+  const [order, payment] = await Promise.all([
+    razorpayRequest<WhiteLabelCustomerRazorpayOrder>(`/orders/${encodeURIComponent(orderId)}`, { credentials }),
+    razorpayRequest<WhiteLabelCustomerRazorpayPayment>(`/payments/${encodeURIComponent(paymentId)}`, { credentials }),
+  ]);
+
+  if (order.notes?.kind !== "white_label_plan_switch") {
+    throw new HttpError(400, "Razorpay order is not a white-label plan checkout.");
+  }
+  if (order.notes?.orgId !== orgId) {
+    throw new HttpError(403, "This Razorpay order belongs to another organization.");
+  }
+  if (payment.order_id !== order.id) {
+    throw new HttpError(400, "Payment does not belong to this Razorpay order.");
+  }
+  if (payment.status !== "captured") {
+    throw new HttpError(409, `Payment status is ${payment.status}; expected captured.`);
+  }
+  if (payment.amount !== order.amount || String(payment.currency).toUpperCase() !== String(order.currency).toUpperCase()) {
+    throw new HttpError(409, "Payment amount or currency does not match the order.");
+  }
+
+  const targetPlanId = String(order.notes?.targetPlanId ?? "");
+  if (!isValidObjectId(targetPlanId)) throw new HttpError(400, "Missing target plan on Razorpay order.");
+
+  const { targetPlan } = await applyWhiteLabelPlanSwitch({
+    orgId,
+    targetPlanId,
+    paymentProvider: "razorpay",
+    idempotencyKey: `white-label-plan-switch:${order.id}`,
+    paidAt: new Date(),
+    razorpayOrderId: order.id,
+    razorpayPaymentId: payment.id,
+  });
+
+  response.json({ success: true, planId: String(targetPlan._id), planName: targetPlan.name });
 }
 
 export async function downloadWhiteLabelRechargeInvoice(request: AuthenticatedRequest, response: Response) {
