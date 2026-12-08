@@ -19,11 +19,9 @@ import {
 } from "../controllers/razorpayBillingController.js";
 import {
   createWhiteLabelCustomerCheckout,
-  createWhiteLabelPlanCheckout,
   downloadWhiteLabelCustomerInvoice,
   getWhiteLabelCustomerBilling,
   verifyWhiteLabelCustomerCheckout,
-  verifyWhiteLabelPlanCheckout,
   createWhiteLabelRechargeCheckout,
   verifyWhiteLabelRechargeCheckout,
   downloadWhiteLabelRechargeInvoice,
@@ -54,8 +52,6 @@ billingRouter.get("/transactions", asyncHandler(listBillingTransactions));
 billingRouter.get("/white-label", requireWhiteLabelEnabled, asyncHandler(getWhiteLabelCustomerBilling));
 billingRouter.post("/white-label/checkout", requireWhiteLabelEnabled, requireRole("owner", "admin", "billing"), asyncHandler(createWhiteLabelCustomerCheckout));
 billingRouter.post("/white-label/verify", requireWhiteLabelEnabled, requireRole("owner", "admin", "billing"), asyncHandler(verifyWhiteLabelCustomerCheckout));
-billingRouter.post("/white-label/plan-checkout", requireWhiteLabelEnabled, requireRole("owner", "admin", "billing"), asyncHandler(createWhiteLabelPlanCheckout));
-billingRouter.post("/white-label/plan-checkout/verify", requireWhiteLabelEnabled, requireRole("owner", "admin", "billing"), asyncHandler(verifyWhiteLabelPlanCheckout));
 billingRouter.post("/white-label/recharge", requireWhiteLabelEnabled, requireRole("owner", "admin", "billing"), asyncHandler(createWhiteLabelRechargeCheckout));
 billingRouter.post("/white-label/recharge/verify", requireWhiteLabelEnabled, requireRole("owner", "admin", "billing"), asyncHandler(verifyWhiteLabelRechargeCheckout));
 billingRouter.get("/white-label/recharge/:rechargeId/invoice", requireWhiteLabelEnabled, asyncHandler(downloadWhiteLabelRechargeInvoice));

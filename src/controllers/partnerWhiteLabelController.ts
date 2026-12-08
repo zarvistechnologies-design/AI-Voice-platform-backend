@@ -294,53 +294,6 @@ function parseBrandInput(value: unknown, current?: Record<string, unknown>) {
   };
 }
 
-const MAX_CUSTOMER_ASSIGNED_PLANS = 4;
-
-async function resolveCustomerAvailablePlanIds(
-  rawIds: unknown,
-  primaryPlanId: Types.ObjectId,
-  accountId: Types.ObjectId,
-  requiredCurrency: string,
-): Promise<Types.ObjectId[]> {
-  const orderedIds: string[] = [String(primaryPlanId)];
-  const seen = new Set<string>(orderedIds);
-  if (Array.isArray(rawIds)) {
-    for (const raw of rawIds) {
-      const id = String(raw ?? "").trim();
-      if (!id || seen.has(id)) continue;
-      if (!Types.ObjectId.isValid(id)) {
-        throw new HttpError(400, "Every assigned plan must be a valid plan ID.");
-      }
-      seen.add(id);
-      orderedIds.push(id);
-    }
-  }
-  if (orderedIds.length > MAX_CUSTOMER_ASSIGNED_PLANS) {
-    throw new HttpError(400, `A customer can be assigned at most ${MAX_CUSTOMER_ASSIGNED_PLANS} plans.`);
-  }
-  if (orderedIds.length === 1) return [primaryPlanId];
-
-  const extraIds = orderedIds.slice(1);
-  const plans = await WhiteLabelPlanModel.find({
-    _id: { $in: extraIds },
-    accountId,
-    status: "published",
-  }).select("_id price.currency").lean();
-  const validById = new Map(plans.map((p) => [String(p._id), p]));
-  const normalizedCurrency = requiredCurrency.trim().toUpperCase();
-  for (const id of extraIds) {
-    const found = validById.get(id);
-    if (!found) {
-      throw new HttpError(404, "All assigned plans must be published plans belonging to this partner account.");
-    }
-    const planCurrency = String((found.price as { currency?: string } | undefined)?.currency ?? "USD").toUpperCase();
-    if (normalizedCurrency && planCurrency !== normalizedCurrency) {
-      throw new HttpError(409, `All plans assigned to this customer must use ${normalizedCurrency} currency.`);
-    }
-  }
-  return orderedIds.map((id) => new Types.ObjectId(id));
-}
-
 function parsePlanInput(value: unknown, options: { pruneUnknownModels?: boolean } = {}) {
   const input = (value ?? {}) as Record<string, unknown>;
   const price = (input.price ?? {}) as Record<string, unknown>;
@@ -1075,9 +1028,6 @@ export async function getPartnerCustomerBilling(request: AuthenticatedRequest, r
     subscription: {
       id: String(subscription._id),
       planId: String(subscription.planId),
-      availablePlanIds: Array.isArray((subscription as { availablePlanIds?: unknown[] }).availablePlanIds) && (subscription as { availablePlanIds?: unknown[] }).availablePlanIds!.length > 0
-        ? (subscription as { availablePlanIds: unknown[] }).availablePlanIds.map((pid) => String(pid))
-        : [String(subscription.planId)],
       planName: subscription.planNameSnapshot || subscription.planKey,
       planVersion: subscription.planVersion,
       status: subscription.status,
@@ -1342,19 +1292,12 @@ export async function provisionPartnerCustomer(request: AuthenticatedRequest, re
       const trialEndsAt = plan.price!.trialDays
         ? new Date(now.getTime() + plan.price!.trialDays * 24 * 60 * 60_000)
         : undefined;
-      const availablePlanIds = await resolveCustomerAvailablePlanIds(
-        request.body.availablePlanIds,
-        plan._id,
-        account._id,
-        snapshots.price.currency,
-      );
       await WhiteLabelSubscriptionModel.create([{
         _id: subscriptionId,
         accountId: account._id,
         brandId: brand._id,
         orgId: organizationId,
         planId: plan._id,
-        availablePlanIds,
         planKey: plan.key,
         planNameSnapshot: plan.name,
         planVersion: plan.version,
@@ -1898,21 +1841,6 @@ export async function updatePartnerCustomerConfig(request: AuthenticatedRequest,
   } | undefined;
   let creditGrant: { amountCredits: number; balanceAfterCredits: number } | undefined;
 
-  const previousPlanId = String(subscription.planId);
-  const effectivePrimaryPlanId = targetPlan ? targetPlan._id : subscription.planId;
-  const resolvedAvailablePlanIds = own(body, "availablePlanIds")
-    ? await resolveCustomerAvailablePlanIds(body.availablePlanIds, effectivePrimaryPlanId, account._id, nextCurrency)
-    : targetPlan
-      ? await resolveCustomerAvailablePlanIds(
-          Array.isArray((subscription as { availablePlanIds?: unknown[] }).availablePlanIds)
-            ? (subscription as { availablePlanIds: unknown[] }).availablePlanIds.filter((pid) => String(pid) !== previousPlanId).slice(0, MAX_CUSTOMER_ASSIGNED_PLANS - 1)
-            : [],
-          targetPlan._id,
-          account._id,
-          nextCurrency,
-        ).catch(() => [targetPlan._id])
-      : undefined;
-
   const session = await startSession();
   try {
     await session.withTransaction(async () => {
@@ -1961,9 +1889,6 @@ export async function updatePartnerCustomerConfig(request: AuthenticatedRequest,
         currentSubscription.planKey = targetPlan.key;
         currentSubscription.planNameSnapshot = targetPlan.name;
         currentSubscription.planVersion = targetPlan.version;
-      }
-      if (resolvedAvailablePlanIds) {
-        currentSubscription.availablePlanIds = resolvedAvailablePlanIds;
       }
       currentSubscription.billingMode = nextBillingMode;
       currentSubscription.provider = isRetailMode ? "razorpay" : "internal";

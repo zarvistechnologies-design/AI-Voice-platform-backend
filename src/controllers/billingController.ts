@@ -89,11 +89,9 @@ export async function billingSummary(request: AuthenticatedRequest, response: Re
       account?.modelAccess as WhiteLabelModelAccess | undefined,
     );
     const currentPlan = {
-      planId: String(subscription.planId),
       id: subscription.planKey,
       name: subscription.planNameSnapshot || plan?.name || subscription.planKey,
       version: subscription.planVersion ?? 1,
-      isCurrent: true,
       monthlyPrice: price.billingType !== "permanent" && price.interval === "month"
         ? Number(price.recurringAmountMinor ?? 0) / 100
         : null,
@@ -115,60 +113,6 @@ export async function billingSummary(request: AuthenticatedRequest, response: Re
         minimumCallAmountMinor: Number(usagePricing.minimumCallAmountMinor ?? 0),
       },
     };
-    const configuredAvailableIds = Array.isArray((subscription as { availablePlanIds?: unknown[] }).availablePlanIds)
-      ? (subscription as { availablePlanIds: unknown[] }).availablePlanIds
-          .map((pid) => String(pid))
-          .filter((pid) => pid && pid !== String(subscription.planId))
-          .slice(0, 3)
-      : [];
-    const extraPlanDocs = configuredAvailableIds.length > 0
-      ? await WhiteLabelPlanModel.find({
-          _id: { $in: configuredAvailableIds },
-          accountId: request.organization.whiteLabelAccountId,
-          status: "published",
-        }).lean()
-      : [];
-    const extraPlansById = new Map(extraPlanDocs.map((doc) => [String(doc._id), doc]));
-    const extraPlans = configuredAvailableIds
-      .map((pid) => extraPlansById.get(pid))
-      .filter((doc): doc is NonNullable<typeof doc> => Boolean(doc))
-      .map((doc) => {
-        const docPrice = (doc.price ?? {}) as Record<string, unknown>;
-        const docAllowances = (doc.allowances ?? {}) as Record<string, unknown>;
-        const docLimits = (doc.limits ?? {}) as Record<string, unknown>;
-        const docUsage = (doc.usagePricing ?? {}) as Record<string, unknown>;
-        const docModelAccess = effectiveWhiteLabelModelAccess(
-          doc.modelAccess as WhiteLabelModelAccess | undefined,
-          account?.modelAccess as WhiteLabelModelAccess | undefined,
-        );
-        return {
-          planId: String(doc._id),
-          id: doc.key,
-          name: doc.name,
-          version: doc.version ?? 1,
-          isCurrent: false,
-          monthlyPrice: docPrice.billingType !== "permanent" && docPrice.interval === "month"
-            ? Number(docPrice.recurringAmountMinor ?? 0) / 100
-            : null,
-          billingType: docPrice.billingType === "permanent" ? "permanent" : "subscription",
-          priceAmount: Number(docPrice.billingType === "permanent" ? docPrice.setupFeeMinor ?? docPrice.recurringAmountMinor ?? 0 : docPrice.recurringAmountMinor ?? 0) / 100,
-          setupFeeMinor: Number(docPrice.setupFeeMinor ?? 0),
-          trialDays: Number(docPrice.trialDays ?? 0),
-          currency: docPrice.currency ?? "USD",
-          interval: docPrice.interval ?? "month",
-          limits: docLimits,
-          features: (doc.features ?? {}) as Record<string, boolean>,
-          includedMinutes: Number(docAllowances.includedMinutes ?? 0),
-          includedCredits: Number(docAllowances.includedCredits ?? 0),
-          models: whiteLabelModelCatalogForAccess(docModelAccess),
-          usagePricing: {
-            mode: docUsage.mode ?? "cost_markup",
-            markupBps: Number(docUsage.markupBps ?? 0),
-            perMinuteAmountMinor: Number(docUsage.perMinuteAmountMinor ?? 0),
-            minimumCallAmountMinor: Number(docUsage.minimumCallAmountMinor ?? 0),
-          },
-        };
-      });
     response.json({
       configured: Boolean(retailBilling && razorpayCredentials?.keyId && razorpayCredentials.keySecret),
       paymentReadiness: {
@@ -186,7 +130,7 @@ export async function billingSummary(request: AuthenticatedRequest, response: Re
       wallet,
       creditSettings: { ...creditBillingSettings, partnerUsagePricing: usagePricing },
       currentPlan,
-      plans: [currentPlan, ...extraPlans],
+      plans: [currentPlan],
       usage: {
         agents: usage.agents,
         members: usage.members,
