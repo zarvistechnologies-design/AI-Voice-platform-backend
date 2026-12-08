@@ -1,9 +1,11 @@
-import type { RequestHandler } from "express";
+import type { Request, RequestHandler } from "express";
 
 type RateLimitOptions = {
   windowMs: number;
   max: number;
   message: string;
+  keyGenerator?: (request: Request) => string;
+  skipSuccessfulRequests?: boolean;
 };
 
 type RateLimitEntry = {
@@ -11,12 +13,22 @@ type RateLimitEntry = {
   resetAt: number;
 };
 
-export function createRateLimit({ windowMs, max, message }: RateLimitOptions): RequestHandler {
+export function defaultRateLimitKey(request: Request) {
+  return request.ip || request.socket.remoteAddress || "unknown";
+}
+
+export function createRateLimit({
+  windowMs,
+  max,
+  message,
+  keyGenerator,
+  skipSuccessfulRequests = false,
+}: RateLimitOptions): RequestHandler {
   const entries = new Map<string, RateLimitEntry>();
 
   return (request, response, next) => {
     const now = Date.now();
-    const key = request.ip || request.socket.remoteAddress || "unknown";
+    const key = keyGenerator?.(request) || defaultRateLimitKey(request);
     const existing = entries.get(key);
     const entry = !existing || existing.resetAt <= now
       ? { count: 0, resetAt: now + windowMs }
@@ -45,6 +57,14 @@ export function createRateLimit({ windowMs, max, message }: RateLimitOptions): R
       response.setHeader("Retry-After", String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000))));
       response.status(429).json({ message });
       return;
+    }
+
+    if (skipSuccessfulRequests) {
+      response.on("finish", () => {
+        if (response.statusCode < 400 && entry.count > 0) {
+          entry.count -= 1;
+        }
+      });
     }
 
     next();

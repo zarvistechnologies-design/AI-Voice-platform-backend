@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
 
 import {
   changePassword,
@@ -13,6 +13,7 @@ import {
   refresh,
   register,
   resendVerification,
+  resendVerificationByEmail,
   resetPassword,
   revokeSession,
   setupTwoFactor,
@@ -21,27 +22,56 @@ import {
 } from "../controllers/authController.js";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { requireAuth, requireInteractiveSession } from "../middleware/auth.js";
-import { createRateLimit } from "../middleware/rateLimit.js";
+import { createRateLimit, defaultRateLimitKey } from "../middleware/rateLimit.js";
 
 export const authRouter = Router();
 
+function ipAndEmailRateLimitKey(request: Request) {
+  const ip = defaultRateLimitKey(request);
+  const body = request.body as { email?: unknown } | undefined;
+  const email = typeof body?.email === "string" ? body.email.trim().toLowerCase().slice(0, 160) : "";
+  return email ? `${ip}:${email}` : ip;
+}
+
 const authAttemptLimit = createRateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 30,
+  max: 60,
   message: "Too many authentication attempts. Try again later.",
+  skipSuccessfulRequests: true,
+});
+const loginAccountLimit = createRateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: "Too many authentication attempts. Try again later.",
+  keyGenerator: ipAndEmailRateLimitKey,
+  skipSuccessfulRequests: true,
+});
+const loginIpSafetyLimit = createRateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 200,
+  message: "Too many authentication attempts. Try again later.",
+  skipSuccessfulRequests: true,
+});
+const refreshLimit = createRateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 120,
+  message: "Too many session refresh attempts. Try again later.",
+  skipSuccessfulRequests: true,
 });
 const authRecoveryLimit = createRateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   message: "Too many account recovery attempts. Try again later.",
+  keyGenerator: ipAndEmailRateLimitKey,
 });
 
 authRouter.post("/register", authAttemptLimit, asyncHandler(register));
-authRouter.post("/login", authAttemptLimit, asyncHandler(login));
+authRouter.post("/login", loginIpSafetyLimit, loginAccountLimit, asyncHandler(login));
 authRouter.get("/google/config", asyncHandler(googleAuthConfig));
 authRouter.post("/google", authAttemptLimit, asyncHandler(googleLogin));
-authRouter.post("/refresh", authAttemptLimit, asyncHandler(refresh));
+authRouter.post("/refresh", refreshLimit, asyncHandler(refresh));
 authRouter.post("/verify-email", asyncHandler(verifyEmail));
+authRouter.post("/resend-verification-email", authRecoveryLimit, asyncHandler(resendVerificationByEmail));
 authRouter.post("/forgot-password", authRecoveryLimit, asyncHandler(forgotPassword));
 authRouter.post("/reset-password", authRecoveryLimit, asyncHandler(resetPassword));
 authRouter.get("/me", requireAuth, asyncHandler(me));

@@ -254,23 +254,42 @@ export async function login(request: Request, response: Response) {
   const whiteLabel = await resolveWhiteLabelRequestContext(request);
   validateEmail(normalizedEmail);
   validatePassword(rawPassword);
-  const user = await UserModel.findOne({ email: normalizedEmail }).select("+passwordHash +twoFactorSecretEncrypted");
+  const user = await UserModel.findOne({ email: normalizedEmail }).select(
+    "+passwordHash +googleSubject +twoFactorSecretEncrypted",
+  );
   if (!user) throw new HttpError(401, "Invalid email or password.");
   if (user.lockUntil && user.lockUntil.getTime() > Date.now()) {
     throw new HttpError(423, "This account is temporarily locked after repeated failed login attempts.");
   }
-  if (!user.passwordHash || !(await bcrypt.compare(rawPassword, user.passwordHash))) {
+  if (user.lockUntil && user.lockUntil.getTime() <= Date.now()) {
+    // Clear expired lockout counters so the next single typo does not immediately re-lock.
+    user.loginAttempts = 0;
+    user.lockUntil = undefined;
+  }
+  if (!user.passwordHash) {
+    throw new HttpError(
+      401,
+      user.googleSubject
+        ? "This account uses Google sign-in. Continue with Google, or use Forgot password to set a password."
+        : "No password is set for this account yet. Use Forgot password or your activation link to set a password.",
+    );
+  }
+  if (!(await bcrypt.compare(rawPassword, user.passwordHash))) {
     user.loginAttempts += 1;
     if (user.loginAttempts >= 5) user.lockUntil = new Date(Date.now() + 15 * 60 * 1000);
     await user.save();
     throw new HttpError(401, "Invalid email or password.");
   }
-  if ((env.requireEmailVerification || whiteLabel?.requireEmailVerification) && !user.emailVerified) {
+  const emailVerificationRequired = whiteLabel
+    ? whiteLabel.requireEmailVerification
+    : env.requireEmailVerification;
+  if (emailVerificationRequired && !user.emailVerified) {
     throw new HttpError(403, "Verify your email before signing in.");
   }
   if (user.twoFactorEnabled) {
-    if (!twoFactorCode) throw new HttpError(401, "Two-factor code required.");
-    if (!user.twoFactorSecretEncrypted || !verifyTotp(decryptSecret(user.twoFactorSecretEncrypted), twoFactorCode)) {
+    const cleanTwoFactorCode = typeof twoFactorCode === "string" ? twoFactorCode.trim() : "";
+    if (!cleanTwoFactorCode) throw new HttpError(401, "Two-factor code required.");
+    if (!user.twoFactorSecretEncrypted || !verifyTotp(decryptSecret(user.twoFactorSecretEncrypted), cleanTwoFactorCode)) {
       throw new HttpError(401, "Invalid two-factor code.");
     }
   }
@@ -418,6 +437,20 @@ export async function resendVerification(request: AuthenticatedRequest, response
   if (user.emailVerified) throw new HttpError(409, "Email is already verified.");
   const verificationUrl = await verificationFor(user, await trustedClientBaseUrl(request), await emailBrandForRequest(request));
   response.json({ sent: true, ...(env.nodeEnv === "development" ? { verificationUrl } : {}) });
+}
+
+export async function resendVerificationByEmail(request: Request, response: Response) {
+  const email = normalizeEmail(String(request.body.email ?? ""));
+  validateEmail(email);
+  const user = await UserModel.findOne({ email }).select("+passwordHash +googleSubject");
+  let verificationUrl = "";
+  if (user && !user.emailVerified && (user.passwordHash || user.googleSubject)) {
+    verificationUrl = await verificationFor(user, await trustedClientBaseUrl(request), await emailBrandForRequest(request));
+  }
+  response.json({
+    sent: true,
+    ...(env.nodeEnv === "development" && verificationUrl ? { verificationUrl } : {}),
+  });
 }
 
 export async function forgotPassword(request: Request, response: Response) {
