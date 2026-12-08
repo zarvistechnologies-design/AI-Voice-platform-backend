@@ -130,6 +130,17 @@ function requestModelAccess(request: AuthenticatedRequest) {
   return (request as WhiteLabelEntitledRequest).whiteLabelSubscription?.modelAccess;
 }
 
+function defaultAgentMaxConcurrentCalls(request: AuthenticatedRequest) {
+  const wlSub = (request as WhiteLabelEntitledRequest).whiteLabelSubscription;
+  const isWhiteLabelCustomer = Boolean(wlSub || request.organization?.whiteLabelAccountId);
+  if (!isWhiteLabelCustomer) return 5;
+  const planLimit = Number(wlSub?.limits?.concurrentCalls);
+  if (Number.isFinite(planLimit) && planLimit >= 1) {
+    return Math.min(3, Math.floor(planLimit));
+  }
+  return 3;
+}
+
 function filterVoiceConfigForRequest<T extends { modelCatalog: unknown }>(
   request: AuthenticatedRequest,
   configuration: T,
@@ -823,7 +834,11 @@ export async function createPublicWidgetToken(request: Request, response: Respon
   }));
 }
 
-async function ensureStarterAgent(userId: string, access?: WhiteLabelModelAccess) {
+async function ensureStarterAgent(
+  userId: string,
+  access?: WhiteLabelModelAccess,
+  maxConcurrentCalls = 5,
+) {
   const existing = await VoiceAgentModel.findOne({ ownerId: userId });
   if (existing) {
     return;
@@ -839,6 +854,7 @@ async function ensureStarterAgent(userId: string, access?: WhiteLabelModelAccess
     language: "English",
     voice: "Puck",
     providerModel: "gemini-realtime",
+    maxConcurrentCalls,
     ...modelStack,
     firstMessage: "Hi, this is Maya from Growth Desk. How can I help today?",
     prompt:
@@ -944,7 +960,7 @@ export async function listAgents(request: AuthenticatedRequest, response: Respon
   const loadAgents = async () => {
     let agents = await findAgents();
     if (agents.length === 0) {
-      await ensureStarterAgent(userId, access);
+      await ensureStarterAgent(userId, access, defaultAgentMaxConcurrentCalls(request));
       agents = await findAgents();
     }
     return {
@@ -1004,6 +1020,7 @@ export async function createAgent(request: AuthenticatedRequest, response: Respo
     providerModel: providerModels.includes(request.body.providerModel)
       ? request.body.providerModel
       : "openai-realtime",
+    maxConcurrentCalls: defaultAgentMaxConcurrentCalls(request),
     ...modelStack,
     prompt: cleanText(
       request.body.prompt,
@@ -1140,7 +1157,7 @@ export async function getDashboardBootstrap(request: AuthenticatedRequest, respo
   ]);
   let agents = initialAgents;
   if (agents.length === 0) {
-    await ensureStarterAgent(userId, access);
+    await ensureStarterAgent(userId, access, defaultAgentMaxConcurrentCalls(request));
     agents = await VoiceAgentModel.find({ ownerId: userId }).sort({ createdAt: 1 });
   }
   response.json({
@@ -1272,6 +1289,7 @@ export async function createAgentFromTemplate(request: AuthenticatedRequest, res
     const agentInput = {
       ownerId: userId,
       ...legacyTemplate,
+      maxConcurrentCalls: defaultAgentMaxConcurrentCalls(request),
       ...defaultAgentModelStack(requestModelAccess(request)),
       status: "Draft",
       phone: "",
@@ -1349,6 +1367,7 @@ export async function createAgentFromTemplate(request: AuthenticatedRequest, res
       const isGemini = stack.pipelineMode === "realtime" && stack.realtimeProvider === "gemini";
       return {
         ...stack,
+        maxConcurrentCalls: defaultAgentMaxConcurrentCalls(request),
         voice: isGemini ? "Puck" : "alloy",
         providerModel: isGemini ? "gemini-realtime" : "openai-realtime",
       };
