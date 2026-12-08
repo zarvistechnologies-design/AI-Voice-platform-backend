@@ -18,6 +18,14 @@ import { WhiteLabelAccountModel } from "../models/WhiteLabelAccount.js";
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
 import { HttpError } from "../utils/httpError.js";
 import { RECHARGE_GST_RATE_BPS } from "../utils/rechargePricing.js";
+import {
+  callingPlans,
+  findPurchasablePlan,
+  whatsappPlans,
+  type BillingMode,
+  type CallingPlanId,
+  type WhatsAppPlanId,
+} from "../config/planCatalog.js";
 import { usdToWalletRate, walletCurrency } from "./billingCurrency.js";
 import {
   checkAndTriggerBalanceAlerts,
@@ -120,6 +128,121 @@ function monthStart() {
   return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1));
 }
 
+export function istDayStart(reference = new Date()) {
+  const istOffsetMs = 5.5 * 60 * 60 * 1_000;
+  const shifted = new Date(reference.getTime() + istOffsetMs);
+  return new Date(
+    Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - istOffsetMs,
+  );
+}
+
+const DAILY_LIMIT_PLANS = new Set<string>(["calling_starter", "calling_growth", "calling_business"]);
+
+export function isDailyLimitCallingPlan(plan: string) {
+  return DAILY_LIMIT_PLANS.has(plan);
+}
+
+export async function getConnectedCallCounts(orgId: string) {
+  const dayStart = istDayStart();
+  const month = monthStart();
+  const [today, thisMonth, total] = await Promise.all([
+    CallDetailRecordModel.countDocuments({
+      ownerId: orgId,
+      $or: [{ connected: true }, { startedAt: { $ne: null } }],
+      createdAt: { $gte: dayStart },
+    }),
+    CallDetailRecordModel.countDocuments({
+      ownerId: orgId,
+      $or: [{ connected: true }, { startedAt: { $ne: null } }],
+      createdAt: { $gte: month },
+    }),
+    CallDetailRecordModel.countDocuments({
+      ownerId: orgId,
+      $or: [{ connected: true }, { startedAt: { $ne: null } }],
+    }),
+  ]);
+  return { today, thisMonth, total };
+}
+
+export async function getPerCallAllowanceStatus(
+  orgId: string,
+  subscription: {
+    plan?: string;
+    billingMode?: string;
+    status?: string;
+    dailyCallLimit?: number | null;
+    currentPeriodEnd?: Date | null;
+  } | null,
+  wallet: {
+    remainingCalls?: number;
+    totalPurchasedCalls?: number;
+    connectedCallsUsed?: number;
+  } | null,
+) {
+  const counts = await getConnectedCallCounts(orgId);
+  const plan = String(subscription?.plan ?? "free");
+  const billingMode = (subscription?.billingMode ?? "default") as BillingMode;
+  const remainingCalls = Math.max(0, Number(wallet?.remainingCalls ?? 0));
+  const totalPurchasedCalls = Math.max(0, Number(wallet?.totalPurchasedCalls ?? 0));
+  const connectedCallsUsed = Math.max(0, Number(wallet?.connectedCallsUsed ?? 0));
+  const planDef = callingPlans[plan as CallingPlanId] ?? callingPlans.free;
+  const configuredDailyLimit = subscription?.dailyCallLimit ?? planDef.dailyCallLimit ?? null;
+  const periodActive = !subscription?.currentPeriodEnd || new Date(subscription.currentPeriodEnd) > new Date();
+  const subscriptionActive = subscription?.status === "active" || subscription?.status === "trialing";
+  const usesDailyCeiling = (isDailyLimitCallingPlan(plan) || (plan === "calling_custom" && Number(configuredDailyLimit) > 0))
+    && Number(configuredDailyLimit) > 0;
+
+  let blocked = false;
+  let blockReason = "";
+  let exhausted = false;
+
+  if (billingMode === "per_call") {
+    if (usesDailyCeiling) {
+      if (!subscriptionActive || !periodActive) {
+        blocked = true;
+        exhausted = true;
+        blockReason = "Your monthly calling plan is inactive or expired. Recharge or renew your plan in Billing to continue calling.";
+      } else if (counts.today >= Number(configuredDailyLimit)) {
+        if (remainingCalls > 0) {
+          // Allow spillover into purchased call pack if user also has pack credits.
+          blocked = false;
+        } else {
+          blocked = true;
+          exhausted = true;
+          blockReason = `Daily ceiling of ${configuredDailyLimit} connected calls reached for today. Upgrade your plan or purchase a call pack in Billing.`;
+        }
+      }
+    } else if (remainingCalls <= 0) {
+      blocked = true;
+      exhausted = true;
+      blockReason = totalPurchasedCalls > 0
+        ? "All purchased connected calls have been exhausted (0 calls remaining). Please recharge in Billing to continue calling."
+        : "No connected calls remaining. Choose a calling plan and recharge in Billing to start calling.";
+    }
+  }
+
+  const dailyRemaining = usesDailyCeiling && subscriptionActive && periodActive
+    ? Math.max(0, Number(configuredDailyLimit) - counts.today)
+    : null;
+
+  return {
+    billingMode,
+    plan,
+    usesDailyCeiling,
+    dailyCallLimit: usesDailyCeiling ? Number(configuredDailyLimit) : null,
+    dailyConnectedCalls: counts.today,
+    dailyRemaining,
+    monthlyConnectedCalls: counts.thisMonth,
+    totalConnectedCalls: Math.max(counts.total, connectedCallsUsed),
+    remainingCalls,
+    totalPurchasedCalls,
+    connectedCallsUsed: Math.max(counts.total, connectedCallsUsed),
+    exhausted,
+    blocked,
+    blockReason,
+  };
+}
+
 export async function whiteLabelPeriodMinutes(orgId: string, start?: Date | null, end?: Date | null) {
   const createdAt: Record<string, Date> = { $gte: start ?? monthStart() };
   if (end) createdAt.$lt = end;
@@ -131,7 +254,7 @@ export async function whiteLabelPeriodMinutes(orgId: string, start?: Date | null
 }
 
 export async function billingUsage(orgId: string) {
-  const [agents, members, phoneNumbers, callUsage, creditUsage] = await Promise.all([
+  const [agents, members, phoneNumbers, callUsage, creditUsage, connectedCounts] = await Promise.all([
     VoiceAgentModel.countDocuments({ ownerId: orgId }),
     OrganizationMemberModel.countDocuments({ orgId }),
     PhoneNumberModel.countDocuments({ ownerId: orgId }),
@@ -175,6 +298,7 @@ export async function billingUsage(orgId: string) {
       { $match: { orgId, category: "call", type: { $in: ["deduction", "refund"] }, createdAt: { $gte: monthStart() } } },
       { $group: { _id: null, chargedCredits: { $sum: "$amountCredits" } } },
     ]),
+    getConnectedCallCounts(orgId),
   ]);
   const call = callUsage[0] ?? {};
   const credits = creditUsage[0] ?? {};
@@ -183,6 +307,9 @@ export async function billingUsage(orgId: string) {
     members,
     phoneNumbers,
     calls: call.calls ?? 0,
+    connectedCallsToday: connectedCounts.today,
+    connectedCallsThisMonth: connectedCounts.thisMonth,
+    connectedCallsTotal: connectedCounts.total,
     minutes: Math.round(((call.seconds ?? 0) / 60) * 100) / 100,
     providerCost: call.providerCost ?? 0,
     customerCost: call.customerCost ?? call.providerCost ?? 0,
@@ -198,6 +325,18 @@ export async function assertCallCapacity(orgId: string) {
   const organization = env.whiteLabelEnabled
     ? await OrganizationModel.findById(orgId).select("whiteLabelAccountId").lean()
     : null;
+  if (!organization?.whiteLabelAccountId) {
+    const directSub = await BillingSubscriptionModel.findOne({ orgId })
+      .select("plan billingMode status dailyCallLimit customPerMinuteInr currentPeriodEnd")
+      .lean();
+    if (directSub?.billingMode === "per_call") {
+      const allowance = await getPerCallAllowanceStatus(orgId, directSub, wallet);
+      if (allowance.blocked) {
+        throw new HttpError(402, allowance.blockReason);
+      }
+      return;
+    }
+  }
   const whiteLabelSubscription = organization?.whiteLabelAccountId
     ? await WhiteLabelSubscriptionModel.findOne({
         orgId,
@@ -598,6 +737,11 @@ async function resolveCustomerCharge(call: {
       .select("accountId planKey planVersion status priceSnapshot usagePricingSnapshot allowancesSnapshot currentPeriodStart currentPeriodEnd")
       .lean()
     : null;
+  const directSub = !subscription
+    ? await BillingSubscriptionModel.findOne({ orgId: call.ownerId })
+      .select("plan billingMode status dailyCallLimit customPerMinuteInr")
+      .lean()
+    : null;
   const whiteLabelAccount = subscription?.accountId
     ? await WhiteLabelAccountModel.findById(subscription.accountId)
       .select("ownerOrgId contract.usageBillingMode contract.wholesaleMarkupBps")
@@ -614,6 +758,34 @@ async function resolveCustomerCharge(call: {
       .lean();
     const currency = walletCurrency(wallet?.currency);
     const fxRate = usdToWalletRate(currency, env.costRates.inrPerUsd);
+    const customPerMinuteInr = Number(directSub?.customPerMinuteInr ?? 0);
+    if (directSub?.billingMode === "per_minute" && Number.isFinite(customPerMinuteInr) && customPerMinuteInr > 0) {
+      const inrCharge = call.durationSeconds > 0
+        ? roundedCredits((call.durationSeconds / 60) * customPerMinuteInr)
+        : 0;
+      const negotiatedCharge = currency === "INR"
+        ? inrCharge
+        : roundedCredits(inrCharge / positiveNumber(env.costRates.inrPerUsd, 96.5));
+      const baseWholesale = roundedCredits((sourceProviderCost + sourcePlatformFee) * fxRate);
+      return {
+        targetCharge: negotiatedCharge,
+        providerCost: roundedCredits(sourceProviderCost * fxRate),
+        platformFee: roundedCredits(sourcePlatformFee * fxRate),
+        wholesaleCost: baseWholesale,
+        partnerWholesaleCost: baseWholesale,
+        partnerMargin: 0,
+        currency,
+        fxRate,
+        pricingMode: "negotiated_per_minute",
+        markupMultiplier: 1,
+        planKey: directSub.plan ?? "free",
+        planVersion: 1,
+        llm: roundedCredits((call.costBreakdown?.llm ?? 0) * fxRate),
+        stt: roundedCredits((call.costBreakdown?.stt ?? 0) * fxRate),
+        tts: roundedCredits((call.costBreakdown?.tts ?? 0) * fxRate),
+        pricingIncomplete: false,
+      };
+    }
     const baseWholesale = roundedCredits((sourceProviderCost + sourcePlatformFee) * fxRate);
     return {
       targetCharge: roundedCredits(sourceTarget * fxRate),
@@ -702,6 +874,8 @@ export async function deductCreditsForCall(call: {
   id: string;
   ownerId: string;
   durationSeconds: number;
+  connected?: boolean;
+  startedAt?: Date | null;
   llmTokens: number;
   sttSeconds: number;
   ttsCharacters: number;
@@ -718,6 +892,17 @@ export async function deductCreditsForCall(call: {
     total?: number;
   };
 }) {
+  const organization = env.whiteLabelEnabled
+    ? await OrganizationModel.findById(call.ownerId).select("whiteLabelAccountId").lean()
+    : null;
+  if (!organization?.whiteLabelAccountId) {
+    const directSub = await BillingSubscriptionModel.findOne({ orgId: call.ownerId })
+      .select("plan billingMode status dailyCallLimit currentPeriodEnd")
+      .lean();
+    if (directSub?.billingMode === "per_call") {
+      return deductPerCallCredit(call, directSub);
+    }
+  }
   const customerCharge = await resolveCustomerCharge(call);
   const pricingIsUnpriced = customerCharge.pricingIncomplete;
   const { providerCost, platformFee, targetCharge } = customerCharge;
@@ -1067,6 +1252,483 @@ export async function deductCreditsForCall(call: {
   }
 
   return transaction;
+}
+
+async function deductPerCallCredit(
+  call: {
+    id: string;
+    ownerId: string;
+    durationSeconds: number;
+    connected?: boolean;
+    startedAt?: Date | null;
+  },
+  subscription: {
+    plan?: string;
+    dailyCallLimit?: number | null;
+    status?: string;
+    currentPeriodEnd?: Date | null;
+  },
+) {
+  const isConnected = Boolean(call.connected || call.startedAt);
+  if (!isConnected) {
+    return null;
+  }
+  const deductionKey = `call:${call.ownerId}:${call.id}:call-credit`;
+  await ensureCreditWallet(call.ownerId);
+  const session = await startSession();
+  let transaction: HydratedDocument<BillingTransaction> | null = null;
+  try {
+    await session.withTransaction(async () => {
+      transaction = null;
+      const existing = await BillingTransactionModel.findOne({ deductionKey })
+        .select("+deductionKey")
+        .session(session);
+      if (existing) {
+        transaction = existing;
+        return;
+      }
+
+      const wallet = await CreditWalletModel.findOne({ orgId: call.ownerId }).session(session);
+      if (!wallet) throw new Error("Credit wallet disappeared during per-call settlement.");
+
+      const plan = String(subscription.plan ?? "free");
+      const planDef = callingPlans[plan as CallingPlanId] ?? callingPlans.free;
+      const configuredDailyLimit = subscription.dailyCallLimit ?? planDef.dailyCallLimit ?? 0;
+      const periodActive = !subscription.currentPeriodEnd || new Date(subscription.currentPeriodEnd) > new Date();
+      const subscriptionActive = subscription.status === "active" || subscription.status === "trialing";
+      const hasDailyPlan = (isDailyLimitCallingPlan(plan) || (plan === "calling_custom" && Number(configuredDailyLimit) > 0))
+        && Number(configuredDailyLimit) > 0
+        && periodActive
+        && subscriptionActive;
+
+      const todayConnected = hasDailyPlan
+        ? await CallDetailRecordModel.countDocuments({
+            ownerId: call.ownerId,
+            _id: { $ne: Types.ObjectId.isValid(call.id) ? new Types.ObjectId(call.id) : call.id },
+            $or: [{ connected: true }, { startedAt: { $ne: null } }],
+            createdAt: { $gte: istDayStart() },
+          }).session(session)
+        : 0;
+
+      const withinDailyCeiling = hasDailyPlan && todayConnected < Number(configuredDailyLimit);
+      const shouldDecrementPool = !withinDailyCeiling && wallet.remainingCalls > 0;
+      const nextRemaining = shouldDecrementPool
+        ? Math.max(0, wallet.remainingCalls - 1)
+        : wallet.remainingCalls;
+
+      const updatedWallet = await CreditWalletModel.findOneAndUpdate(
+        { orgId: call.ownerId },
+        {
+          $set: {
+            remainingCalls: nextRemaining,
+            lastCheckedAt: new Date(),
+          },
+          $inc: { connectedCallsUsed: 1 },
+        },
+        { new: true, runValidators: true, session },
+      );
+      if (!updatedWallet) throw new Error("Credit wallet update failed during per-call settlement.");
+
+      if (Types.ObjectId.isValid(call.id)) {
+        await CallDetailRecordModel.updateOne(
+          { _id: call.id },
+          { $set: { connected: true, callCreditDeducted: true } },
+          { session },
+        );
+      }
+
+      [transaction] = await BillingTransactionModel.create([{
+        orgId: call.ownerId,
+        type: "deduction",
+        category: "call",
+        amountCredits: 0,
+        currency: updatedWallet.currency,
+        callId: call.id,
+        deductionKey,
+        balanceAfterCredits: updatedWallet.balanceCredits,
+        description: shouldDecrementPool
+          ? `Connected call (-1 call credit · ${updatedWallet.remainingCalls} left)`
+          : `Connected call (${planDef.name} daily allowance · ${call.durationSeconds}s)`,
+        breakdown: {
+          pricingMode: "per_call",
+          planKey: plan,
+          total: 0,
+        },
+        metadata: {
+          billingMode: "per_call",
+          plan,
+          connected: true,
+          durationSeconds: call.durationSeconds,
+          callCreditsDeducted: shouldDecrementPool ? 1 : 0,
+          dailyPlanAllowance: withinDailyCeiling,
+          remainingCallsAfter: updatedWallet.remainingCalls,
+          connectedCallsUsed: updatedWallet.connectedCallsUsed,
+        },
+      }], { session });
+    }, {
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+    });
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+    transaction = await BillingTransactionModel.findOne({ deductionKey }).select("+deductionKey");
+  } finally {
+    await session.endSession();
+  }
+  return transaction;
+}
+
+export async function activateOrgPlanOrCallPack(input: {
+  orgId: string;
+  planId: string;
+  paymentProvider?: "razorpay" | "internal";
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  amountPaidMinor?: number;
+  currency?: string;
+  idempotencyKey?: string;
+  assignedByAdmin?: boolean;
+}) {
+  const plan = findPurchasablePlan(input.planId);
+  if (!plan) throw new HttpError(400, "Unknown plan selected.");
+  await ensureBillingSubscription(input.orgId);
+  await ensureCreditWallet(input.orgId);
+
+  const claimKey = input.idempotencyKey
+    ? `plan-internal:${input.idempotencyKey}`
+    : input.razorpayPaymentId
+      ? `plan-rzp:${input.razorpayPaymentId}`
+      : input.razorpayOrderId
+        ? `plan-rzp-order:${input.razorpayOrderId}`
+        : "";
+
+  const now = new Date();
+  const periodEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1_000);
+  const session = await startSession();
+  let transaction: HydratedDocument<BillingTransaction> | null = null;
+  let subscriptionDoc = null;
+  let walletDoc = null;
+
+  try {
+    await session.withTransaction(async () => {
+      transaction = null;
+      if (claimKey) {
+        const existing = await BillingTransactionModel.findOne({
+          $or: [
+            { paymentClaimKey: claimKey },
+            ...(input.razorpayPaymentId ? [{ razorpayPaymentId: input.razorpayPaymentId }] : []),
+          ],
+        }).select("+paymentClaimKey").session(session);
+        if (existing) {
+          transaction = existing;
+          subscriptionDoc = await BillingSubscriptionModel.findOne({ orgId: input.orgId }).session(session);
+          walletDoc = await CreditWalletModel.findOne({ orgId: input.orgId }).session(session);
+          return;
+        }
+      }
+
+      if (plan.kind === "calling") {
+        const callsToAdd = plan.includedCalls ?? 0;
+        const subUpdate: Record<string, unknown> = {
+          plan: plan.id,
+          billingMode: "per_call",
+          status: "active",
+          provider: input.paymentProvider ?? "razorpay",
+          dailyCallLimit: plan.dailyCallLimit ?? null,
+          currentPeriodStart: now,
+          currentPeriodEnd: periodEnd,
+          ...(input.assignedByAdmin !== undefined ? { assignedByAdmin: input.assignedByAdmin } : {}),
+        };
+        subscriptionDoc = await BillingSubscriptionModel.findOneAndUpdate(
+          { orgId: input.orgId },
+          { $set: subUpdate },
+          { new: true, upsert: true, runValidators: true, session },
+        );
+        walletDoc = await CreditWalletModel.findOneAndUpdate(
+          { orgId: input.orgId },
+          {
+            ...(callsToAdd > 0 ? { $inc: { remainingCalls: callsToAdd, totalPurchasedCalls: callsToAdd } } : {}),
+            $set: {
+              paymentProvider: input.paymentProvider ?? "razorpay",
+              lastPaymentStatus: "success",
+              lastPaymentAt: now,
+              lastCheckedAt: now,
+            },
+          },
+          { new: true, runValidators: true, session },
+        );
+      } else {
+        subscriptionDoc = await BillingSubscriptionModel.findOneAndUpdate(
+          { orgId: input.orgId },
+          {
+            $set: {
+              whatsappPlan: plan.id as WhatsAppPlanId,
+              whatsappPlanStatus: "active",
+              whatsappPeriodStart: now,
+              whatsappPeriodEnd: periodEnd,
+            },
+          },
+          { new: true, upsert: true, runValidators: true, session },
+        );
+        walletDoc = await CreditWalletModel.findOneAndUpdate(
+          { orgId: input.orgId },
+          {
+            $set: {
+              paymentProvider: input.paymentProvider ?? "razorpay",
+              lastPaymentStatus: "success",
+              lastPaymentAt: now,
+              lastCheckedAt: now,
+            },
+          },
+          { new: true, runValidators: true, session },
+        );
+      }
+
+      if (!walletDoc) throw new Error("Wallet disappeared during plan activation.");
+      [transaction] = await BillingTransactionModel.create([{
+        orgId: input.orgId,
+        type: "topup",
+        category: "plan",
+        amountCredits: 0,
+        currency: (input.currency || walletDoc.currency || "INR").toUpperCase(),
+        description: plan.kind === "calling"
+          ? plan.includedCalls
+            ? `Activated ${plan.name} (+${plan.includedCalls.toLocaleString("en-IN")} connected calls)`
+            : `Activated ${plan.name} (up to ${plan.dailyCallLimit} calls/day)`
+          : `Activated ${plan.name} (monthly WhatsApp plan)`,
+        ...(input.razorpayOrderId ? { razorpayOrderId: input.razorpayOrderId } : {}),
+        ...(input.razorpayPaymentId ? { razorpayPaymentId: input.razorpayPaymentId } : {}),
+        ...(claimKey ? { paymentClaimKey: claimKey } : {}),
+        balanceAfterCredits: walletDoc.balanceCredits,
+        metadata: {
+          kind: "plan_purchase",
+          planId: plan.id,
+          planKind: plan.kind,
+          includedCalls: plan.kind === "calling" ? plan.includedCalls ?? 0 : 0,
+          dailyCallLimit: plan.kind === "calling" ? plan.dailyCallLimit ?? null : null,
+          amountPaidMinor: input.amountPaidMinor ?? Math.round(plan.totalPayableInr * 100),
+          remainingCallsAfter: walletDoc.remainingCalls,
+        },
+      }], { session });
+    }, {
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+    });
+  } catch (error) {
+    if (!claimKey || !isDuplicateKeyError(error)) throw error;
+    transaction = await BillingTransactionModel.findOne({ paymentClaimKey: claimKey }).select("+paymentClaimKey");
+    subscriptionDoc = await BillingSubscriptionModel.findOne({ orgId: input.orgId });
+    walletDoc = await CreditWalletModel.findOne({ orgId: input.orgId });
+  } finally {
+    await session.endSession();
+  }
+
+  return { transaction, subscription: subscriptionDoc, wallet: walletDoc, plan };
+}
+
+export async function deductWalletForPhoneNumber(input: {
+  orgId: string;
+  phoneNumber: string;
+  amountInWalletCurrency: number;
+  idempotencyKey: string;
+  description: string;
+  metadata?: Record<string, unknown>;
+}) {
+  const amount = roundedCredits(Math.max(0, input.amountInWalletCurrency));
+  const wallet = await ensureCreditWallet(input.orgId);
+  if (amount <= 0) {
+    return { wallet, transaction: null, debitedAmount: 0 };
+  }
+  const deductionKey = `vobiz-number-purchase:${input.orgId}:${input.idempotencyKey}`;
+  const session = await startSession();
+  let transaction: HydratedDocument<BillingTransaction> | null = null;
+  let updatedWallet = wallet;
+
+  try {
+    await session.withTransaction(async () => {
+      transaction = null;
+      const existing = await BillingTransactionModel.findOne({ deductionKey })
+        .select("+deductionKey")
+        .session(session);
+      if (existing) {
+        transaction = existing;
+        const currentWallet = await CreditWalletModel.findOne({ orgId: input.orgId }).session(session);
+        if (currentWallet) updatedWallet = currentWallet;
+        return;
+      }
+
+      const debited = await CreditWalletModel.findOneAndUpdate(
+        { orgId: input.orgId, balanceCredits: { $gte: amount } },
+        { $inc: { balanceCredits: -amount }, $set: { lastCheckedAt: new Date() } },
+        { new: true, runValidators: true, session },
+      );
+      if (!debited) {
+        const current = await CreditWalletModel.findOne({ orgId: input.orgId }).session(session);
+        const available = current?.balanceCredits ?? 0;
+        const currency = current?.currency ?? "INR";
+        throw new HttpError(
+          402,
+          `Insufficient prepaid wallet balance to buy ${input.phoneNumber}. Required: ${currency} ${amount.toFixed(2)}, Available: ${currency} ${available.toFixed(2)}. Recharge in Billing first.`,
+        );
+      }
+      updatedWallet = debited;
+      [transaction] = await BillingTransactionModel.create([{
+        orgId: input.orgId,
+        type: "deduction",
+        category: "phone_number",
+        amountCredits: -amount,
+        currency: debited.currency,
+        deductionKey,
+        description: input.description,
+        balanceAfterCredits: debited.balanceCredits,
+        metadata: {
+          kind: "vobiz_number_purchase",
+          phoneNumber: input.phoneNumber,
+          ...(input.metadata ?? {}),
+        },
+      }], { session });
+    }, {
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  return { wallet: updatedWallet, transaction, debitedAmount: amount };
+}
+
+export async function refundWalletForPhoneNumber(input: {
+  orgId: string;
+  phoneNumber: string;
+  amountInWalletCurrency: number;
+  idempotencyKey: string;
+  description: string;
+}) {
+  const amount = roundedCredits(Math.max(0, input.amountInWalletCurrency));
+  if (amount <= 0) return null;
+  const paymentClaimKey = `vobiz-number-refund:${input.orgId}:${input.idempotencyKey}`;
+  const session = await startSession();
+  let transaction: HydratedDocument<BillingTransaction> | null = null;
+  try {
+    await session.withTransaction(async () => {
+      transaction = null;
+      const existing = await BillingTransactionModel.findOne({ paymentClaimKey })
+        .select("+paymentClaimKey")
+        .session(session);
+      if (existing) {
+        transaction = existing;
+        return;
+      }
+      const wallet = await CreditWalletModel.findOneAndUpdate(
+        { orgId: input.orgId },
+        { $inc: { balanceCredits: amount }, $set: { lastCheckedAt: new Date() } },
+        { new: true, runValidators: true, session },
+      );
+      if (!wallet) return;
+      [transaction] = await BillingTransactionModel.create([{
+        orgId: input.orgId,
+        type: "refund",
+        category: "phone_number",
+        amountCredits: amount,
+        currency: wallet.currency,
+        paymentClaimKey,
+        description: input.description,
+        balanceAfterCredits: wallet.balanceCredits,
+        metadata: {
+          kind: "vobiz_number_refund",
+          phoneNumber: input.phoneNumber,
+        },
+      }], { session });
+    }, {
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+    });
+  } finally {
+    await session.endSession();
+  }
+  return transaction;
+}
+
+export async function adminUpdateOrgBilling(input: {
+  orgId: string;
+  billingMode?: BillingMode;
+  plan?: CallingPlanId;
+  dailyCallLimit?: number | null;
+  customPerMinuteInr?: number | null;
+  whatsappPlan?: "" | WhatsAppPlanId;
+  whatsappPlanStatus?: "inactive" | "active" | "cancelled";
+  status?: "active" | "trialing" | "past_due" | "cancelled" | "incomplete";
+  periodDays?: number;
+  adminNotes?: string;
+  callsMode?: "none" | "add" | "set";
+  callsAmount?: number;
+}) {
+  await ensureBillingSubscription(input.orgId);
+  await ensureCreditWallet(input.orgId);
+
+  const subUpdate: Record<string, unknown> = { assignedByAdmin: true };
+  if (input.billingMode) subUpdate.billingMode = input.billingMode;
+  if (input.plan) {
+    subUpdate.plan = input.plan;
+    if (input.dailyCallLimit === undefined) {
+      subUpdate.dailyCallLimit = callingPlans[input.plan]?.dailyCallLimit ?? null;
+    }
+  }
+  if (input.dailyCallLimit !== undefined) subUpdate.dailyCallLimit = input.dailyCallLimit;
+  if (input.customPerMinuteInr !== undefined) subUpdate.customPerMinuteInr = input.customPerMinuteInr;
+  if (input.whatsappPlan !== undefined) {
+    subUpdate.whatsappPlan = input.whatsappPlan;
+    if (!input.whatsappPlan) {
+      subUpdate.whatsappPlanStatus = "inactive";
+    } else if (!input.whatsappPlanStatus) {
+      subUpdate.whatsappPlanStatus = "active";
+    }
+  }
+  if (input.whatsappPlanStatus !== undefined) subUpdate.whatsappPlanStatus = input.whatsappPlanStatus;
+  if (input.status) subUpdate.status = input.status;
+  if (input.adminNotes !== undefined) subUpdate.adminNotes = input.adminNotes;
+  if (input.periodDays && input.periodDays > 0) {
+    const now = new Date();
+    subUpdate.currentPeriodStart = now;
+    subUpdate.currentPeriodEnd = new Date(now.getTime() + input.periodDays * 24 * 60 * 60 * 1_000);
+  } else if (input.plan && isDailyLimitCallingPlan(input.plan)) {
+    const existingSub = await BillingSubscriptionModel.findOne({ orgId: input.orgId }).select("currentPeriodEnd").lean();
+    if (!existingSub?.currentPeriodEnd || existingSub.currentPeriodEnd < new Date()) {
+      const now = new Date();
+      subUpdate.currentPeriodStart = now;
+      subUpdate.currentPeriodEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1_000);
+    }
+  }
+
+  const subscription = await BillingSubscriptionModel.findOneAndUpdate(
+    { orgId: input.orgId },
+    { $set: subUpdate },
+    { new: true, runValidators: true },
+  );
+
+  let wallet = await CreditWalletModel.findOne({ orgId: input.orgId });
+  if (input.callsMode && input.callsMode !== "none" && Number.isFinite(input.callsAmount)) {
+    const callsAmount = Math.max(0, Math.floor(Number(input.callsAmount)));
+    if (input.callsMode === "set") {
+      wallet = await CreditWalletModel.findOneAndUpdate(
+        { orgId: input.orgId },
+        { $set: { remainingCalls: callsAmount, lastCheckedAt: new Date() } },
+        { new: true, runValidators: true },
+      );
+    } else if (input.callsMode === "add" && callsAmount > 0) {
+      wallet = await CreditWalletModel.findOneAndUpdate(
+        { orgId: input.orgId },
+        {
+          $inc: { remainingCalls: callsAmount, totalPurchasedCalls: callsAmount },
+          $set: { lastCheckedAt: new Date() },
+        },
+        { new: true, runValidators: true },
+      );
+    }
+  }
+
+  return { subscription, wallet };
 }
 
 

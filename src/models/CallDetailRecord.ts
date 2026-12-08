@@ -92,6 +92,8 @@ const callDetailRecordSchema = new Schema(
     startedAt: { type: Date },
     endedAt: { type: Date },
     durationSeconds: { type: Number, min: 0, default: 0 },
+    connected: { type: Boolean, default: false, index: true },
+    callCreditDeducted: { type: Boolean, default: false },
     // Atomically reserved against the white-label subscription concurrency
     // counter. Terminal transitions release this exactly once.
     capacitySlotReserved: { type: Boolean, default: false, select: false },

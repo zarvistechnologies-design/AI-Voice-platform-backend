@@ -650,12 +650,12 @@ export async function markCallActive(
       status: { $nin: ["completed", "failed", "cancelled"] },
       startedAt: null,
     },
-    { $set: { status: "active", startedAt: now } },
+    { $set: { status: "active", startedAt: now, connected: true } },
     { new: true },
   );
   const call = firstActivation ?? await CallDetailRecordModel.findOneAndUpdate(
     { livekitRoomName: roomName, status: { $nin: ["completed", "failed", "cancelled"] } },
-    { $set: { status: "active" } },
+    { $set: { status: "active", connected: true } },
     { new: true },
   );
   if (call) {
@@ -1412,6 +1412,8 @@ export async function finalizeTerminalCall(roomName: string) {
           id: billable.id,
           ownerId: billable.ownerId,
           durationSeconds: billable.durationSeconds,
+          connected: Boolean(billable.connected || billable.startedAt),
+          startedAt: billable.startedAt ?? null,
           llmTokens: billable.llmTokens,
           sttSeconds: billable.sttSeconds,
           ttsCharacters: billable.ttsCharacters,
@@ -1476,6 +1478,8 @@ export async function finalizeTerminalCall(roomName: string) {
       id: enriched.id,
       ownerId: enriched.ownerId,
       durationSeconds: enriched.durationSeconds,
+      connected: Boolean(enriched.connected || enriched.startedAt),
+      startedAt: enriched.startedAt ?? null,
       llmTokens: enriched.llmTokens,
       sttSeconds: enriched.sttSeconds,
       ttsCharacters: enriched.ttsCharacters,

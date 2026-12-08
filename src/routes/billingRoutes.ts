@@ -11,10 +11,12 @@ import {
 import {
   cancelEnterpriseSubscription,
   createEnterpriseSubscription,
+  createPlanOrder,
   createRazorpayTopUp,
   downloadBillingInvoice,
   listRazorpayInvoices,
   verifyEnterpriseSubscription,
+  verifyPlanPayment,
   verifyRazorpayPayment,
 } from "../controllers/razorpayBillingController.js";
 import {
@@ -58,6 +60,8 @@ billingRouter.get("/white-label/recharge/:rechargeId/invoice", requireWhiteLabel
 billingRouter.get("/white-label/invoices/:invoiceId", requireWhiteLabelEnabled, asyncHandler(downloadWhiteLabelCustomerInvoice));
 billingRouter.post("/top-up", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(createRazorpayTopUp));
 billingRouter.post("/razorpay/verify", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(verifyRazorpayPayment));
+billingRouter.post("/plans/order", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(createPlanOrder));
+billingRouter.post("/plans/verify", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(verifyPlanPayment));
 billingRouter.post("/checkout", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(createEnterpriseSubscription));
 billingRouter.post("/razorpay/subscription/verify", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(verifyEnterpriseSubscription));
 billingRouter.post("/razorpay/subscription/cancel", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(cancelEnterpriseSubscription));

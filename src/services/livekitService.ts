@@ -933,7 +933,9 @@ async function resolveVobizOutboundTrunkForCall(
 
   let credentials: VobizCredentials;
   try {
-    credentials = await getVobizCredentials(ownerId);
+    const phoneDoc = await PhoneNumberModel.findById(phoneNumberId).select("vobizSource").lean();
+    const preferredSource = phoneDoc?.vobizSource === "master" ? "master" : "auto";
+    credentials = await getVobizCredentials(ownerId, preferredSource);
   } catch (error) {
     if (currentTrunk && !isVobizApiKeyUsername(trunkUser)) {
       return currentTrunkId;
@@ -978,7 +980,9 @@ async function repairVobizOutboundTrunkAfterAuthFailure(
   currentTrunkId: string,
   phoneNumberId: string,
 ): Promise<string> {
-  const credentials = await getVobizCredentials(ownerId);
+  const phoneDoc = await PhoneNumberModel.findById(phoneNumberId).select("vobizSource").lean();
+  const preferredSource = phoneDoc?.vobizSource === "master" ? "master" : "auto";
+  const credentials = await getVobizCredentials(ownerId, preferredSource);
   const repairedTrunkId = await configureVobizLiveKitOutbound(credentials, fromNumber, ownerId, {
     preferredTrunkId: currentTrunkId,
     forceRefreshSipCredentials: true,

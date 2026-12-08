@@ -5,10 +5,28 @@ import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { OrganizationModel } from "../models/Organization.js";
 import { UserModel } from "../models/User.js";
 import { BillingInvoiceModel } from "../models/BillingInvoice.js";
+import { BillingSubscriptionModel } from "../models/BillingSubscription.js";
 import { BillingTransactionModel } from "../models/BillingTransaction.js";
 import { CreditWalletModel } from "../models/CreditWallet.js";
 import { renderBillingInvoiceForOrganization } from "../controllers/razorpayBillingController.js";
-import { ensureCreditWallet, recordCreditTopUp, setCreditWalletBalance } from "../services/billingService.js";
+import {
+  adminUpdateOrgBilling,
+  ensureBillingSubscription,
+  ensureCreditWallet,
+  getPerCallAllowanceStatus,
+  recordCreditTopUp,
+  setCreditWalletBalance,
+} from "../services/billingService.js";
+import {
+  isCallingPlanId,
+  isWhatsAppPlanId,
+  publicCallingPlans,
+  publicWhatsAppPlans,
+  type BillingMode,
+  type CallingPlanId,
+  type WhatsAppPlanId,
+} from "../config/planCatalog.js";
+import { getMasterVobizConfig, saveMasterVobizConfig } from "../services/integrationService.js";
 import { env } from "../config/env.js";
 import { recordAuditLog } from "../services/auditLogService.js";
 import { randomBytes } from "node:crypto";
@@ -46,17 +64,20 @@ platformRouter.get("/billing/accounts", asyncHandler(async (request: Authenticat
     OrganizationModel.countDocuments(filter),
   ]);
   const ids = organizations.map((org) => String(org._id));
-  const [owners, invoiceSummaries, wallets] = await Promise.all([
+  const [owners, invoiceSummaries, wallets, subscriptions] = await Promise.all([
     UserModel.find({ _id: { $in: organizations.map((org) => org.ownerUserId) } }).select("name email").lean(),
     BillingInvoiceModel.aggregate([{ $match: { orgId: { $in: organizations.map((org) => org._id) } } }, { $sort: { createdAt: -1 } }, { $group: { _id: "$orgId", invoiceCount: { $sum: 1 }, lastInvoice: { $first: "$$ROOT" } } }]),
-    CreditWalletModel.find({ orgId: { $in: ids } }).select("orgId balanceCredits currency lastPaymentAt lastPaymentStatus").lean(),
+    CreditWalletModel.find({ orgId: { $in: ids } }).select("orgId balanceCredits currency remainingCalls totalPurchasedCalls connectedCallsUsed lastPaymentAt lastPaymentStatus").lean(),
+    BillingSubscriptionModel.find({ orgId: { $in: organizations.map((org) => org._id) } }).select("orgId plan billingMode status dailyCallLimit customPerMinuteInr whatsappPlan whatsappPlanStatus currentPeriodEnd").lean(),
   ]);
   const ownerMap = new Map(owners.map((owner) => [String(owner._id), owner]));
   const walletMap = new Map(wallets.map((wallet) => [wallet.orgId, wallet]));
+  const subscriptionMap = new Map(subscriptions.map((sub) => [String(sub.orgId), sub]));
   const invoiceMap = new Map(invoiceSummaries.map((summary) => [String(summary._id), summary]));
-  response.json({ page, total, limit, accounts: organizations.map((org) => {
+  response.json({ page, total, limit, callingPlans: publicCallingPlans, whatsappPlans: publicWhatsAppPlans, accounts: organizations.map((org) => {
     const invoiceSummary = invoiceMap.get(String(org._id));
     return { ...org, owner: ownerMap.get(String(org.ownerUserId)) ?? null, wallet: walletMap.get(String(org._id)) ?? null,
+      subscription: subscriptionMap.get(String(org._id)) ?? null,
       invoiceCount: invoiceSummary?.invoiceCount ?? 0,
       lastInvoice: invoiceSummary?.lastInvoice ?? null };
   }) });
@@ -65,13 +86,190 @@ platformRouter.get("/billing/accounts/:orgId", asyncHandler(async (request: Auth
   if (!isValidObjectId(request.params.orgId)) throw new HttpError(400, "Invalid account ID.");
   const organization = await OrganizationModel.findById(request.params.orgId).select("name slug ownerUserId billingProfile referralCode createdAt whiteLabelAccountId").lean();
   if (!organization) throw new HttpError(404, "Account not found.");
-  const [owner, wallet, invoices, transactions] = await Promise.all([
+  const [owner, wallet, subscription, invoices, transactions] = await Promise.all([
     UserModel.findById(organization.ownerUserId).select("name email").lean(),
-    CreditWalletModel.findOne({ orgId: request.params.orgId }).lean(),
+    ensureCreditWallet(request.params.orgId),
+    ensureBillingSubscription(request.params.orgId),
     BillingInvoiceModel.find({ orgId: request.params.orgId }).sort({ createdAt: -1 }).limit(100).lean(),
-    BillingTransactionModel.find({ orgId: request.params.orgId, category: { $in: ["payment", "auto_reload"] } }).sort({ createdAt: -1 }).limit(100).lean(),
+    BillingTransactionModel.find({ orgId: request.params.orgId, category: { $in: ["payment", "auto_reload", "plan", "phone_number"] } }).sort({ createdAt: -1 }).limit(100).lean(),
   ]);
-  response.json({ organization, owner, wallet, invoices, transactions });
+  const callAllowance = await getPerCallAllowanceStatus(request.params.orgId, subscription, wallet);
+  response.json({
+    organization,
+    owner,
+    wallet,
+    subscription,
+    callAllowance,
+    callingPlans: publicCallingPlans,
+    whatsappPlans: publicWhatsAppPlans,
+    invoices,
+    transactions,
+  });
+}));
+platformRouter.put("/billing/accounts/:orgId/plan", asyncHandler(async (request: AuthenticatedRequest, response: Response) => {
+  if (!isValidObjectId(request.params.orgId)) throw new HttpError(400, "Invalid account ID.");
+  const organization = await OrganizationModel.findById(request.params.orgId).select("_id name").lean();
+  if (!organization) throw new HttpError(404, "Account not found.");
+
+  const rawMode = request.body?.billingMode;
+  let billingMode: BillingMode | undefined;
+  if (rawMode !== undefined) {
+    if (rawMode !== "default" && rawMode !== "per_minute" && rawMode !== "per_call") {
+      throw new HttpError(400, "billingMode must be default, per_minute, or per_call.");
+    }
+    billingMode = rawMode;
+  }
+
+  const rawPlan = request.body?.plan;
+  let plan: CallingPlanId | undefined;
+  if (rawPlan !== undefined) {
+    const candidate = String(rawPlan).trim();
+    if (!isCallingPlanId(candidate)) {
+      throw new HttpError(400, "Unknown calling plan selected.");
+    }
+    plan = candidate;
+  }
+
+  const rawDailyLimit = request.body?.dailyCallLimit;
+  let dailyCallLimit: number | null | undefined;
+  if (rawDailyLimit !== undefined) {
+    if (rawDailyLimit === null || rawDailyLimit === "") {
+      dailyCallLimit = null;
+    } else {
+      const parsed = Number(rawDailyLimit);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000) {
+        throw new HttpError(400, "dailyCallLimit must be between 0 and 1,000,000.");
+      }
+      dailyCallLimit = Math.floor(parsed);
+    }
+  }
+
+  const rawPerMinute = request.body?.customPerMinuteInr;
+  let customPerMinuteInr: number | null | undefined;
+  if (rawPerMinute !== undefined) {
+    if (rawPerMinute === null || rawPerMinute === "") {
+      customPerMinuteInr = null;
+    } else {
+      const parsed = Number(rawPerMinute);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10_000) {
+        throw new HttpError(400, "customPerMinuteInr must be between 0 and 10,000.");
+      }
+      customPerMinuteInr = Math.round(parsed * 100) / 100;
+    }
+  }
+
+  const rawWhatsappPlan = request.body?.whatsappPlan;
+  let whatsappPlan: "" | WhatsAppPlanId | undefined;
+  if (rawWhatsappPlan !== undefined) {
+    const candidate = String(rawWhatsappPlan).trim();
+    if (candidate !== "" && !isWhatsAppPlanId(candidate)) {
+      throw new HttpError(400, "Unknown WhatsApp plan selected.");
+    }
+    whatsappPlan = candidate as "" | WhatsAppPlanId;
+  }
+
+  const rawWhatsappStatus = request.body?.whatsappPlanStatus;
+  let whatsappPlanStatus: "inactive" | "active" | "cancelled" | undefined;
+  if (rawWhatsappStatus !== undefined) {
+    if (rawWhatsappStatus !== "inactive" && rawWhatsappStatus !== "active" && rawWhatsappStatus !== "cancelled") {
+      throw new HttpError(400, "Invalid whatsappPlanStatus.");
+    }
+    whatsappPlanStatus = rawWhatsappStatus;
+  }
+
+  const rawStatus = request.body?.status;
+  let status: "active" | "trialing" | "past_due" | "cancelled" | "incomplete" | undefined;
+  if (rawStatus !== undefined) {
+    if (!["active", "trialing", "past_due", "cancelled", "incomplete"].includes(String(rawStatus))) {
+      throw new HttpError(400, "Invalid subscription status.");
+    }
+    status = rawStatus;
+  }
+
+  const callsMode = request.body?.callsMode === "set" || request.body?.callsMode === "add"
+    ? request.body.callsMode
+    : "none";
+  const callsAmount = request.body?.callsAmount !== undefined ? Number(request.body.callsAmount) : undefined;
+  if (callsMode !== "none" && (!Number.isFinite(callsAmount) || Number(callsAmount) < 0 || Number(callsAmount) > 10_000_000)) {
+    throw new HttpError(400, "callsAmount must be between 0 and 10,000,000.");
+  }
+
+  const periodDays = request.body?.periodDays !== undefined ? Number(request.body.periodDays) : undefined;
+  const adminNotes = typeof request.body?.adminNotes === "string" ? request.body.adminNotes.trim().slice(0, 500) : undefined;
+
+  const beforeSub = await ensureBillingSubscription(request.params.orgId);
+  const beforeWallet = await ensureCreditWallet(request.params.orgId);
+
+  const updated = await adminUpdateOrgBilling({
+    orgId: request.params.orgId,
+    billingMode,
+    plan,
+    dailyCallLimit,
+    customPerMinuteInr,
+    whatsappPlan,
+    whatsappPlanStatus,
+    status,
+    periodDays,
+    adminNotes,
+    callsMode,
+    callsAmount,
+  });
+
+  await recordAuditLog(request, {
+    action: "platform.customer_plan_updated",
+    resource: "billing_subscription",
+    resourceId: String(updated.subscription?._id ?? request.params.orgId),
+    orgId: request.params.orgId,
+    before: {
+      billingMode: beforeSub.billingMode,
+      plan: beforeSub.plan,
+      dailyCallLimit: beforeSub.dailyCallLimit,
+      customPerMinuteInr: beforeSub.customPerMinuteInr,
+      whatsappPlan: beforeSub.whatsappPlan,
+      remainingCalls: beforeWallet.remainingCalls,
+    },
+    after: {
+      billingMode: updated.subscription?.billingMode,
+      plan: updated.subscription?.plan,
+      dailyCallLimit: updated.subscription?.dailyCallLimit,
+      customPerMinuteInr: updated.subscription?.customPerMinuteInr,
+      whatsappPlan: updated.subscription?.whatsappPlan,
+      remainingCalls: updated.wallet?.remainingCalls,
+    },
+  });
+
+  const callAllowance = await getPerCallAllowanceStatus(
+    request.params.orgId,
+    updated.subscription,
+    updated.wallet,
+  );
+  response.json({
+    subscription: updated.subscription,
+    wallet: updated.wallet,
+    callAllowance,
+  });
+}));
+platformRouter.get("/billing/vobiz-master", asyncHandler(async (_request: AuthenticatedRequest, response: Response) => {
+  response.json(await getMasterVobizConfig());
+}));
+platformRouter.put("/billing/vobiz-master", asyncHandler(async (request: AuthenticatedRequest, response: Response) => {
+  const authId = String(request.body?.authId ?? "").trim();
+  const authToken = typeof request.body?.authToken === "string" ? request.body.authToken.trim() : undefined;
+  const defaultNumberPriceInr = request.body?.defaultNumberPriceInr !== undefined
+    ? Number(request.body.defaultNumberPriceInr)
+    : undefined;
+  const saved = await saveMasterVobizConfig({
+    authId,
+    authToken,
+    defaultNumberPriceInr,
+  });
+  await recordAuditLog(request, {
+    action: "platform.vobiz_master_updated",
+    resource: "vobiz_master",
+    resourceId: saved.authId,
+    after: { authId: saved.authId, defaultNumberPriceInr: saved.defaultNumberPriceInr },
+  });
+  response.json(saved);
 }));
 platformRouter.get("/billing/accounts/:orgId/invoices/:invoiceId", asyncHandler(async (request: AuthenticatedRequest, response: Response) => {
   if (!isValidObjectId(request.params.orgId) || !isValidObjectId(request.params.invoiceId)) throw new HttpError(400, "Invalid invoice ID.");

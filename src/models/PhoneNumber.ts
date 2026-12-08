@@ -32,6 +32,12 @@ const phoneNumberSchema = new Schema(
     dispatchRuleId: { type: String, trim: true, default: "" },
     provider: { type: String, trim: true, default: "Vobiz" },
     providerNumberId: { type: String, trim: true, default: "" },
+    vobizSource: {
+      type: String,
+      enum: ["", "byo", "master"],
+      default: "",
+    },
+    setupFee: { type: Number, min: 0, default: 0 },
     sipConfig: {
       type: new Schema(
         {

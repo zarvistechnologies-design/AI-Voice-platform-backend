@@ -7,11 +7,13 @@ import {
   creditBillingSettings,
   ensureBillingSubscription,
   ensureCreditWallet,
+  getPerCallAllowanceStatus,
   planCatalog,
   recentCreditTransactions,
   updateAutoReloadSettings,
   whiteLabelPeriodMinutes,
 } from "../services/billingService.js";
+import { callingPlans, publicCallingPlans, publicWhatsAppPlans, whatsappPlans, type CallingPlanId, type WhatsAppPlanId } from "../config/planCatalog.js";
 import { HttpError } from "../utils/httpError.js";
 import { razorpayConfigured } from "../services/razorpayService.js";
 import { env } from "../config/env.js";
@@ -167,6 +169,12 @@ export async function billingSummary(request: AuthenticatedRequest, response: Re
     recentCreditTransactions(id, 25),
     OrganizationModel.findById(id).select("name billingProfile").lean(),
   ]);
+  const callAllowance = await getPerCallAllowanceStatus(id, subscription, wallet);
+  const billingMode = subscription.billingMode ?? "default";
+  const activeCallingPlan = callingPlans[(subscription.plan as CallingPlanId) ?? "free"] ?? callingPlans.free;
+  const activeWhatsAppPlan = subscription.whatsappPlan
+    ? whatsappPlans[subscription.whatsappPlan as WhatsAppPlanId] ?? null
+    : null;
   response.json({
     configured: razorpayConfigured(),
     paymentReadiness: {
@@ -184,7 +192,13 @@ export async function billingSummary(request: AuthenticatedRequest, response: Re
     displayCurrency: "INR",
     inrPerUsd,
     paymentProvider: razorpayConfigured() ? "razorpay" : "internal",
-    billingModel: "pay_as_you_go",
+    billingModel: billingMode === "per_call" ? "per_call" : "pay_as_you_go",
+    billingMode,
+    callAllowance,
+    callingPlans: publicCallingPlans,
+    whatsappPlans: publicWhatsAppPlans,
+    activeCallingPlan,
+    activeWhatsAppPlan,
     subscription,
     wallet,
     creditSettings: creditBillingSettings,

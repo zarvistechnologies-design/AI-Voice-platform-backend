@@ -7,6 +7,9 @@ const creditWalletSchema = new Schema(
     // still records the full cost of already-admitted concurrent calls.
     balanceCredits: { type: Number, default: 0 },
     lifetimePurchasedCredits: { type: Number, min: 0, default: 0 },
+    remainingCalls: { type: Number, min: 0, default: 0 },
+    totalPurchasedCalls: { type: Number, min: 0, default: 0 },
+    connectedCallsUsed: { type: Number, min: 0, default: 0 },
     currency: { type: String, trim: true, uppercase: true, default: "USD" },
     autoReloadEnabled: { type: Boolean, default: false },
     reloadThresholdCredits: { type: Number, min: 0, default: 5 },

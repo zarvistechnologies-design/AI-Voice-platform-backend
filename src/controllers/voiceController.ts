@@ -38,9 +38,16 @@ import {
 import {
   connectVobiz,
   disconnectVobiz,
+  getMasterVobizConfig,
   getVobizCredentials,
   getVobizIntegration,
+  resolveVobizCredentialsForOrg,
 } from "../services/integrationService.js";
+import {
+  deductWalletForPhoneNumber,
+  ensureCreditWallet,
+  refundWalletForPhoneNumber,
+} from "../services/billingService.js";
 import {
   configureVobizLiveKitInbound,
   findVobizOwnedNumber,
@@ -848,9 +855,10 @@ async function ensureStarterAgent(userId: string, access?: WhiteLabelModelAccess
 }
 
 async function loadDashboardVoiceConfig(userId: string) {
-  const [configuration, vobiz, customSarvamVoices] = await Promise.all([
+  const [configuration, vobiz, masterVobiz, customSarvamVoices] = await Promise.all([
     livekitConfiguration(),
     getVobizIntegration(userId),
+    getMasterVobizConfig(),
     CustomVoiceModel.find({ ownerId: userId, provider: "sarvam" })
       .sort({ createdAt: -1 })
       .lean(),
@@ -911,9 +919,12 @@ async function loadDashboardVoiceConfig(userId: string) {
     ...configuration,
     modelCatalog,
     vobiz: {
-      configured: vobiz?.status === "connected",
+      configured: vobiz?.status === "connected" || masterVobiz.configured,
+      byoConfigured: vobiz?.status === "connected",
+      masterConfigured: masterVobiz.configured,
+      defaultNumberPriceInr: masterVobiz.defaultNumberPriceInr,
       accountId: vobiz?.accountId ?? "",
-      status: vobiz?.status ?? "disconnected",
+      status: vobiz?.status ?? (masterVobiz.configured ? "master_ready" : "disconnected"),
       ownedNumberCount: vobiz?.metadata?.ownedNumberCount ?? 0,
     },
   };
@@ -2097,7 +2108,7 @@ export async function assignPhoneNumberAgent(request: AuthenticatedRequest, resp
       let outboundTrunkId = phone.outboundTrunkId;
       try {
         if (phone.provider === "Vobiz") {
-          const credentials = await getVobizCredentials(userId);
+          const credentials = await getVobizCredentials(userId, phone.vobizSource === "master" ? "master" : "auto");
           if (assignmentDirection === "Outbound") {
             await findVobizOwnedNumber(credentials, phone.number);
           } else {
@@ -2347,7 +2358,7 @@ export async function deletePhoneNumber(request: AuthenticatedRequest, response:
 
     if (phone.provider === "Vobiz") {
       try {
-        const credentials = await getVobizCredentials(userId);
+        const credentials = await getVobizCredentials(userId, phone.vobizSource === "master" ? "master" : "auto");
         await unassignVobizNumberFromTrunk(credentials, phone.number);
       } catch (error) {
         warnings.push(`Vobiz cleanup: ${error instanceof Error ? error.message : String(error)}`);
@@ -2396,6 +2407,7 @@ async function saveVobizRoute(input: {
   label?: string;
   direction: "Inbound" | "Outbound" | "Both";
   reservation: PhoneNumberReservationLease;
+  vobizSource?: "byo" | "master";
 }) {
   await input.reservation.assertHeld();
   const pendingPhone = await PhoneNumberModel.create({
@@ -2410,6 +2422,8 @@ async function saveVobizRoute(input: {
     dispatchRuleId: "",
     provider: "Vobiz",
     providerNumberId: input.number.id,
+    vobizSource: input.vobizSource ?? "byo",
+    setupFee: input.number.setup_fee ?? 0,
     monthlyFee: input.number.monthly_fee ?? 0,
     currency: input.number.currency ?? "INR",
     status: "Needs setup",
@@ -2652,7 +2666,7 @@ export async function activateInboundPhoneNumber(request: AuthenticatedRequest, 
     try {
       route = existing.provider === "Vobiz"
         ? await activateVobizInboundRoute(
-            await getVobizCredentials(userId),
+            await getVobizCredentials(userId, existing.vobizSource === "master" ? "master" : "auto"),
             agent,
             existing.number,
             phoneMutation.token,
@@ -2676,7 +2690,7 @@ export async function activateInboundPhoneNumber(request: AuthenticatedRequest, 
 
     let outboundTrunkId = existing.direction === "Inbound" ? "" : existing.outboundTrunkId;
     if (existing.provider === "Vobiz" && nextDirection !== "Inbound") {
-      const credentials = await getVobizCredentials(userId);
+      const credentials = await getVobizCredentials(userId, existing.vobizSource === "master" ? "master" : "auto");
       const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, existing.number, userId, {
         preferredTrunkId: outboundTrunkId,
       });
@@ -2824,21 +2838,48 @@ export async function listVobizAccountNumbers(request: AuthenticatedRequest, res
 }
 
 export async function browseVobizInventory(request: AuthenticatedRequest, response: Response) {
-  const credentials = await getVobizCredentials(ownerId(request));
-  response.json(
-    await listVobizInventory(credentials, {
-      country: cleanText(request.query.country),
-      search: cleanText(request.query.search),
-      page: Number(request.query.page) || 1,
-      perPage: Number(request.query.perPage) || 25,
-    }),
-  );
+  const userId = ownerId(request);
+  const requestedSource = cleanText(request.query.source);
+  const preferredSource = requestedSource === "byo" ? "byo" : requestedSource === "master" ? "master" : "auto";
+  const [{ credentials, source, defaultNumberPriceInr }, masterConfig, wallet] = await Promise.all([
+    resolveVobizCredentialsForOrg(userId, preferredSource),
+    getMasterVobizConfig(),
+    ensureCreditWallet(userId),
+  ]);
+  const inventory = await listVobizInventory(credentials, {
+    country: cleanText(request.query.country),
+    search: cleanText(request.query.search),
+    page: Number(request.query.page) || 1,
+    perPage: Number(request.query.perPage) || 25,
+  });
+  const items = source === "master" && defaultNumberPriceInr > 0
+    ? inventory.items.map((item) => {
+        const providerMonthly = Number(item.monthly_fee ?? 0);
+        const effectiveMonthly = Math.max(defaultNumberPriceInr, providerMonthly);
+        return {
+          ...item,
+          monthly_fee: effectiveMonthly,
+          currency: item.currency || "INR",
+        };
+      })
+    : inventory.items;
+  response.json({
+    ...inventory,
+    items,
+    source,
+    masterConfigured: masterConfig.configured,
+    defaultNumberPriceInr,
+    wallet: {
+      balanceCredits: wallet.balanceCredits,
+      currency: wallet.currency,
+    },
+  });
 }
 
 export async function importPhoneNumber(request: AuthenticatedRequest, response: Response) {
   const userId = ownerId(request);
   const agent = await findAgent(request);
-  const credentials = await getVobizCredentials(userId);
+  const { credentials, source: vobizSource } = await resolveVobizCredentialsForOrg(userId);
   const requestedNumber = requireE164(request.body.phoneNumber);
   const reservation = await reservePhoneNumber(userId, requestedNumber);
 
@@ -2855,6 +2896,7 @@ export async function importPhoneNumber(request: AuthenticatedRequest, response:
       label: request.body.label,
       direction: phoneDirection(request.body.direction),
       reservation,
+      vobizSource,
     });
     if (!phone) throw new HttpError(500, "The imported phone number could not be saved.");
     await reservation.finalize(String(phone._id));
@@ -2876,7 +2918,12 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
   const reservation = await reservePhoneNumber(userId, requestedNumber, { operation: "purchase" });
 
   try {
-    const credentials = await getVobizCredentials(userId);
+    const requestedSource = cleanText(request.body.source);
+    const preferredSource = requestedSource === "byo" ? "byo" : requestedSource === "master" ? "master" : "auto";
+    const { credentials, source: vobizSource, defaultNumberPriceInr } = await resolveVobizCredentialsForOrg(
+      userId,
+      preferredSource,
+    );
     let vobizNumber = reservation.purchaseRecovery === "confirmed"
       ? recoveredVobizNumber(reservation.confirmedProviderNumber, requestedNumber)
       : null;
@@ -2893,7 +2940,53 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
       }
     }
 
+    let walletDebitedAmount = 0;
+    let feeCurrency = cleanText(request.body.currency, "INR").toUpperCase();
+
     if (!vobizNumber) {
+      if (vobizSource === "master") {
+        // Resolve authoritative fee from Master Vobiz inventory / platform default and debit prepaid wallet first.
+        const inventoryLookup = await listVobizInventory(credentials, {
+          country: cleanText(request.body.country) || undefined,
+          search: requestedNumber.replace(/^\+/, ""),
+          perPage: 25,
+        }).catch(() => ({ items: [] as VobizNumber[] }));
+        const matched = inventoryLookup.items.find((item) => item.e164 === requestedNumber);
+        const setupFee = Math.max(0, Number(matched?.setup_fee ?? 0));
+        const monthlyFee = Math.max(0, Number(matched?.monthly_fee ?? 0));
+        const providerTotal = setupFee + monthlyFee;
+        const effectiveTotal = defaultNumberPriceInr > 0
+          ? Math.max(defaultNumberPriceInr, providerTotal)
+          : providerTotal;
+        feeCurrency = (matched?.currency || cleanText(request.body.currency, "INR")).toUpperCase();
+        const wallet = await ensureCreditWallet(userId);
+        const inrPerUsd = Number.isFinite(env.costRates.inrPerUsd) && env.costRates.inrPerUsd > 0
+          ? env.costRates.inrPerUsd
+          : 96.5;
+        let chargeInWalletCurrency = effectiveTotal;
+        if (feeCurrency !== wallet.currency) {
+          chargeInWalletCurrency = feeCurrency === "INR" && wallet.currency === "USD"
+            ? effectiveTotal / inrPerUsd
+            : feeCurrency === "USD" && wallet.currency === "INR"
+              ? effectiveTotal * inrPerUsd
+              : effectiveTotal;
+        }
+        const debitResult = await deductWalletForPhoneNumber({
+          orgId: userId,
+          phoneNumber: requestedNumber,
+          amountInWalletCurrency: chargeInWalletCurrency,
+          idempotencyKey: reservation.idempotencyKey,
+          description: `Vobiz number purchase (${requestedNumber})`,
+          metadata: {
+            vobizSource: "master",
+            setupFee,
+            monthlyFee,
+            sourceCurrency: feeCurrency,
+          },
+        });
+        walletDebitedAmount = debitResult.debitedAmount;
+      }
+
       await reservation.assertHeld();
       await reservation.beginPurchaseAttempt();
       try {
@@ -2906,11 +2999,22 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
       } catch (error) {
         if (error instanceof VobizPurchaseUnconfirmedError) {
           await reservation.markPurchaseUnconfirmed().catch(() => undefined);
-        } else if (
-          error instanceof HttpError
-          && [400, 404, 409, 422].includes(error.statusCode)
-        ) {
-          await reservation.markPurchaseFailed().catch(() => undefined);
+        } else {
+          if (walletDebitedAmount > 0) {
+            await refundWalletForPhoneNumber({
+              orgId: userId,
+              phoneNumber: requestedNumber,
+              amountInWalletCurrency: walletDebitedAmount,
+              idempotencyKey: reservation.idempotencyKey,
+              description: `Refund for failed Vobiz number purchase (${requestedNumber})`,
+            }).catch(() => undefined);
+          }
+          if (
+            error instanceof HttpError
+            && [400, 404, 409, 422].includes(error.statusCode)
+          ) {
+            await reservation.markPurchaseFailed().catch(() => undefined);
+          }
         }
         throw error;
       }
@@ -2920,32 +3024,43 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
     const direction = phoneDirection(request.body.direction);
     const requestedAgentId = cleanText(request.body.agentId);
     const agent = requestedAgentId ? await findAgent(request) : null;
+    const effectiveMonthlyFee = vobizSource === "master" && defaultNumberPriceInr > 0
+      ? Math.max(defaultNumberPriceInr, Number(vobizNumber.monthly_fee ?? 0))
+      : (vobizNumber.monthly_fee ?? 0);
+    const enrichedNumber: VobizNumber = {
+      ...vobizNumber,
+      monthly_fee: effectiveMonthlyFee,
+      currency: vobizNumber.currency ?? feeCurrency,
+    };
     const phone = agent
       ? await saveVobizRoute({
           userId,
           agent,
           credentials,
-          number: vobizNumber,
+          number: enrichedNumber,
           label: request.body.label,
           direction,
           reservation,
+          vobizSource,
         })
       : await (async () => {
           await reservation.assertHeld();
           return PhoneNumberModel.create({
             ownerId: userId,
-            number: vobizNumber.e164,
-            label: cleanText(request.body.label, `${vobizNumber.region || vobizNumber.country} Vobiz number`),
+            number: enrichedNumber.e164,
+            label: cleanText(request.body.label, `${enrichedNumber.region || enrichedNumber.country} Vobiz number`),
             direction,
-            region: [vobizNumber.region, vobizNumber.country].filter(Boolean).join(", ") || "Vobiz",
+            region: [enrichedNumber.region, enrichedNumber.country].filter(Boolean).join(", ") || "Vobiz",
             agentId: null,
             inboundTrunkId: "",
             outboundTrunkId: "",
             dispatchRuleId: "",
             provider: "Vobiz",
-            providerNumberId: vobizNumber.id,
-            monthlyFee: vobizNumber.monthly_fee ?? 0,
-            currency: vobizNumber.currency ?? cleanText(request.body.currency, "INR"),
+            providerNumberId: enrichedNumber.id,
+            vobizSource,
+            setupFee: enrichedNumber.setup_fee ?? 0,
+            monthlyFee: enrichedNumber.monthly_fee ?? 0,
+            currency: enrichedNumber.currency ?? cleanText(request.body.currency, "INR"),
             status: "Needs setup",
           }).catch((error: unknown) => rethrowPhoneNumberWriteError(error, userId, requestedNumber));
         })();
@@ -2970,11 +3085,11 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
 
 export async function syncPhoneNumbers(request: AuthenticatedRequest, response: Response) {
   const userId = ownerId(request);
-  const credentials = await getVobizCredentials(userId);
-  const [vobiz, routes] = await Promise.all([
-    listVobizOwnedNumbers(credentials),
-    PhoneNumberModel.find({ ownerId: userId, provider: "Vobiz", lifecycle: { $ne: "deleting" } }).select("_id number"),
-  ]);
+  const routes = await PhoneNumberModel.find({ ownerId: userId, provider: "Vobiz", lifecycle: { $ne: "deleting" } })
+    .select("_id number vobizSource");
+  const hasMasterRoutes = routes.some((route) => route.vobizSource === "master");
+  const credentials = await getVobizCredentials(userId, hasMasterRoutes && routes.every((r) => r.vobizSource === "master") ? "master" : "auto");
+  const vobiz = await listVobizOwnedNumbers(credentials);
 
   let repaired = 0;
   let needsSetup = 0;
@@ -2994,10 +3109,14 @@ export async function syncPhoneNumbers(request: AuthenticatedRequest, response: 
 
     const route = await phoneMutation.phone.populate<{ agentId: VoiceAgentDocument | null }>("agentId");
     try {
+      const routeCredentials = await getVobizCredentials(
+        userId,
+        route.vobizSource === "master" ? "master" : "auto",
+      );
       if (route.direction === "Outbound") {
         if (route.status === "Ready") {
           let outboundTrunkId = route.outboundTrunkId;
-          const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, route.number, userId, {
+          const dedicatedTrunkId = await configureVobizLiveKitOutbound(routeCredentials, route.number, userId, {
             preferredTrunkId: outboundTrunkId,
           });
           outboundTrunkId = dedicatedTrunkId || outboundTrunkId || env.livekitSipOutboundTrunkId;
@@ -3028,7 +3147,7 @@ export async function syncPhoneNumbers(request: AuthenticatedRequest, response: 
       try {
         await phoneMutation.updateLocked({ $set: { status: "Needs setup" } });
         const inboundRoute = await activateVobizInboundRoute(
-          credentials,
+          routeCredentials,
           route.agentId,
           route.number,
           phoneMutation.token,
@@ -3038,7 +3157,7 @@ export async function syncPhoneNumbers(request: AuthenticatedRequest, response: 
         routeChange = inboundRoute.routeChange;
         let outboundTrunkId = route.direction === "Inbound" ? "" : route.outboundTrunkId;
         if (route.direction !== "Inbound") {
-          const dedicatedTrunkId = await configureVobizLiveKitOutbound(credentials, route.number, userId, {
+          const dedicatedTrunkId = await configureVobizLiveKitOutbound(routeCredentials, route.number, userId, {
             preferredTrunkId: outboundTrunkId,
           });
           outboundTrunkId = dedicatedTrunkId || outboundTrunkId || env.livekitSipOutboundTrunkId;

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ClientSession } from "mongoose";
 
 import { IntegrationDeliveryModel } from "../models/IntegrationDelivery.js";
+import { BillingProviderConfigModel } from "../models/BillingProviderConfig.js";
 import { CampaignLeadModel } from "../models/CampaignLead.js";
 import { ProviderIntegrationModel } from "../models/ProviderIntegration.js";
 import { DigitalBotAgentConnectionModel } from "../models/DigitalBotAgentConnection.js";
@@ -249,17 +250,181 @@ const integrationRetrySeconds = [60, 300, 1800, 7200, 43200];
 const integrationDeliveryLeaseMs = 2 * 60_000;
 const integrationDeliveryConcurrency = 5;
 
+const MASTER_VOBIZ_CONFIG_KEY = "vobiz:master_credentials";
+
+export type MasterVobizConfig = {
+  configured: boolean;
+  authId: string;
+  defaultNumberPriceInr: number;
+  hasSipCredentials: boolean;
+  source: "database" | "env" | "unconfigured";
+};
+
+type StoredMasterVobizPayload = {
+  authId: string;
+  authTokenEncrypted: string;
+  sipUsername?: string;
+  sipPasswordEncrypted?: string;
+  sipCredentialId?: string;
+  defaultNumberPriceInr?: number;
+};
+
+export async function getMasterVobizConfig(): Promise<MasterVobizConfig> {
+  const row = await BillingProviderConfigModel.findOne({ key: MASTER_VOBIZ_CONFIG_KEY }).lean();
+  if (row?.value) {
+    try {
+      const parsed = JSON.parse(row.value) as StoredMasterVobizPayload;
+      if (parsed.authId && parsed.authTokenEncrypted) {
+        return {
+          configured: true,
+          authId: parsed.authId,
+          defaultNumberPriceInr: Number(parsed.defaultNumberPriceInr) || env.vobizDefaultNumberPriceInr || 0,
+          hasSipCredentials: Boolean(parsed.sipUsername && parsed.sipPasswordEncrypted),
+          source: "database",
+        };
+      }
+    } catch {
+      // fall back to env
+    }
+  }
+  if (env.vobizMasterAuthId && env.vobizMasterAuthToken) {
+    return {
+      configured: true,
+      authId: env.vobizMasterAuthId,
+      defaultNumberPriceInr: env.vobizDefaultNumberPriceInr || 0,
+      hasSipCredentials: Boolean(env.vobizMasterSipUsername && env.vobizMasterSipPassword),
+      source: "env",
+    };
+  }
+  return {
+    configured: false,
+    authId: "",
+    defaultNumberPriceInr: env.vobizDefaultNumberPriceInr || 0,
+    hasSipCredentials: false,
+    source: "unconfigured",
+  };
+}
+
+export async function getMasterVobizCredentials(): Promise<{
+  credentials: VobizCredentials;
+  defaultNumberPriceInr: number;
+}> {
+  const row = await BillingProviderConfigModel.findOne({ key: MASTER_VOBIZ_CONFIG_KEY }).lean();
+  if (row?.value) {
+    try {
+      const parsed = JSON.parse(row.value) as StoredMasterVobizPayload;
+      if (parsed.authId && parsed.authTokenEncrypted) {
+        const authToken = decryptSecret(parsed.authTokenEncrypted);
+        const sipPassword = parsed.sipPasswordEncrypted ? decryptSecret(parsed.sipPasswordEncrypted) : "";
+        return {
+          credentials: {
+            authId: parsed.authId,
+            authToken,
+            ...(parsed.sipUsername && sipPassword
+              ? {
+                  sipUsername: parsed.sipUsername,
+                  sipPassword,
+                  ...(parsed.sipCredentialId ? { sipCredentialId: parsed.sipCredentialId } : {}),
+                }
+              : {}),
+          },
+          defaultNumberPriceInr: Number(parsed.defaultNumberPriceInr) || env.vobizDefaultNumberPriceInr || 0,
+        };
+      }
+    } catch {
+      // fall through to env or error
+    }
+  }
+  if (env.vobizMasterAuthId && env.vobizMasterAuthToken) {
+    return {
+      credentials: {
+        authId: env.vobizMasterAuthId,
+        authToken: env.vobizMasterAuthToken,
+        ...(env.vobizMasterSipUsername && env.vobizMasterSipPassword
+          ? {
+              sipUsername: env.vobizMasterSipUsername,
+              sipPassword: env.vobizMasterSipPassword,
+              ...(env.vobizMasterSipCredentialId ? { sipCredentialId: env.vobizMasterSipCredentialId } : {}),
+            }
+          : {}),
+      },
+      defaultNumberPriceInr: env.vobizDefaultNumberPriceInr || 0,
+    };
+  }
+  throw new HttpError(409, "Platform Master Vobiz credentials are not configured yet. Ask the platform admin to configure Master Vobiz or connect your own Vobiz account.");
+}
+
+export async function saveMasterVobizConfig(input: {
+  authId: string;
+  authToken?: string;
+  defaultNumberPriceInr?: number;
+}) {
+  const authId = input.authId.trim();
+  if (!authId) throw new HttpError(400, "Enter a Master Vobiz Auth ID.");
+  const existingRow = await BillingProviderConfigModel.findOne({ key: MASTER_VOBIZ_CONFIG_KEY }).lean();
+  let existingParsed: StoredMasterVobizPayload | null = null;
+  if (existingRow?.value) {
+    try {
+      existingParsed = JSON.parse(existingRow.value) as StoredMasterVobizPayload;
+    } catch {
+      existingParsed = null;
+    }
+  }
+  let authToken = (input.authToken ?? "").trim();
+  if (!authToken && existingParsed?.authTokenEncrypted) {
+    authToken = decryptSecret(existingParsed.authTokenEncrypted);
+  }
+  if (!authToken && env.vobizMasterAuthToken && env.vobizMasterAuthId === authId) {
+    authToken = env.vobizMasterAuthToken;
+  }
+  if (!authToken) throw new HttpError(400, "Enter a Master Vobiz Auth Token.");
+
+  // Verify credentials against Vobiz before saving.
+  await listVobizOwnedNumbers({ authId, authToken }, 1, 1);
+
+  const payload: StoredMasterVobizPayload = {
+    ...(existingParsed && existingParsed.authId === authId ? existingParsed : {}),
+    authId,
+    authTokenEncrypted: encryptSecret(authToken),
+    defaultNumberPriceInr: Number.isFinite(Number(input.defaultNumberPriceInr))
+      ? Math.max(0, Number(input.defaultNumberPriceInr))
+      : existingParsed?.defaultNumberPriceInr ?? env.vobizDefaultNumberPriceInr ?? 0,
+  };
+  await BillingProviderConfigModel.findOneAndUpdate(
+    { key: MASTER_VOBIZ_CONFIG_KEY },
+    { $set: { key: MASTER_VOBIZ_CONFIG_KEY, value: JSON.stringify(payload) } },
+    { upsert: true, new: true },
+  );
+  return getMasterVobizConfig();
+}
+
 export async function getVobizIntegration(ownerId: string) {
   return ProviderIntegrationModel.findOne({ ownerId, provider: "vobiz" });
 }
 
-export async function getVobizCredentials(ownerId: string): Promise<VobizCredentials> {
+export async function resolveVobizCredentialsForOrg(
+  ownerId: string,
+  preferredSource: "auto" | "byo" | "master" = "auto",
+): Promise<{
+  credentials: VobizCredentials;
+  source: "byo" | "master";
+  defaultNumberPriceInr: number;
+}> {
+  if (preferredSource === "master") {
+    const master = await getMasterVobizCredentials();
+    return { ...master, source: "master" };
+  }
+
   const integration = await ProviderIntegrationModel.findOne({
     ownerId,
     provider: "vobiz",
   }).select("+secretEncrypted");
   if (!integration) {
-    throw new HttpError(409, "Connect your Vobiz account before managing phone numbers.");
+    if (preferredSource === "byo") {
+      throw new HttpError(409, "Connect your Vobiz account before managing phone numbers.");
+    }
+    const master = await getMasterVobizCredentials();
+    return { ...master, source: "master" };
   }
   let authToken = "";
   try {
@@ -290,16 +455,28 @@ export async function getVobizCredentials(ownerId: string): Promise<VobizCredent
     }
   }
   return {
-    authId: integration.accountId,
-    authToken,
-    ...(sipUsername && sipPassword
-      ? {
-          sipUsername,
-          sipPassword,
-          ...(sipCredentialId ? { sipCredentialId } : {}),
-        }
-      : {}),
+    credentials: {
+      authId: integration.accountId,
+      authToken,
+      ...(sipUsername && sipPassword
+        ? {
+            sipUsername,
+            sipPassword,
+            ...(sipCredentialId ? { sipCredentialId } : {}),
+          }
+        : {}),
+    },
+    source: "byo",
+    defaultNumberPriceInr: 0,
   };
+}
+
+export async function getVobizCredentials(
+  ownerId: string,
+  preferredSource: "auto" | "byo" | "master" = "auto",
+): Promise<VobizCredentials> {
+  const resolved = await resolveVobizCredentialsForOrg(ownerId, preferredSource);
+  return resolved.credentials;
 }
 
 export async function saveVobizSipCredentials(
@@ -308,6 +485,24 @@ export async function saveVobizSipCredentials(
   sip: { sipUsername: string; sipPassword: string; sipCredentialId?: string },
 ) {
   if (!sip.sipUsername.trim() || !sip.sipPassword) return;
+  const masterRow = await BillingProviderConfigModel.findOne({ key: MASTER_VOBIZ_CONFIG_KEY }).lean();
+  if (masterRow?.value) {
+    try {
+      const parsed = JSON.parse(masterRow.value) as StoredMasterVobizPayload;
+      if (parsed.authId === authId) {
+        parsed.sipUsername = sip.sipUsername.trim();
+        parsed.sipCredentialId = sip.sipCredentialId?.trim() ?? "";
+        parsed.sipPasswordEncrypted = encryptSecret(sip.sipPassword);
+        await BillingProviderConfigModel.updateOne(
+          { key: MASTER_VOBIZ_CONFIG_KEY },
+          { $set: { value: JSON.stringify(parsed) } },
+        );
+        return;
+      }
+    } catch {
+      // ignore
+    }
+  }
   await ProviderIntegrationModel.updateOne(
     { ownerId, provider: "vobiz", accountId: authId },
     {

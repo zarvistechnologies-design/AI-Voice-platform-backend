@@ -1,4 +1,4 @@
-﻿import { Schema, model, type InferSchemaType } from "mongoose";
+import { Schema, model, type InferSchemaType } from "mongoose";
 
 const transactionBreakdownSchema = new Schema(
   {
@@ -34,7 +34,7 @@ const billingTransactionSchema = new Schema(
     },
     category: {
       type: String,
-      enum: ["payment", "call", "adjustment", "auto_reload"],
+      enum: ["payment", "call", "adjustment", "auto_reload", "phone_number", "plan"],
       required: true,
       index: true,
     },
