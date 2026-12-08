@@ -34,6 +34,8 @@ export type PublicBrandConfig = {
   hostname: string;
   productName: string;
   companyName: string;
+  tagline?: string;
+  loginSubtitle?: string;
   logoUrl: string;
   logoDarkUrl: string;
   iconUrl: string;
@@ -655,6 +657,8 @@ function brandPublicConfig(
     hostname,
     productName: branding.productName,
     companyName: branding.companyName,
+    tagline: (branding as { tagline?: string }).tagline || "",
+    loginSubtitle: (branding as { loginSubtitle?: string }).loginSubtitle || "",
     logoUrl: branding.logoUrl,
     logoDarkUrl: branding.logoDarkUrl || branding.logoUrl,
     iconUrl: branding.iconUrl,
@@ -838,7 +842,7 @@ export async function resolvePublicBrand(value: string, platformFallback = true)
 
   const domain = await WhiteLabelDomainModel.findOne({
     hostname,
-    kind: "app",
+    kind: { $in: ["app", "link"] },
     status: "active",
   });
   let valueToCache: PublicBrandConfig | null = null;

@@ -26,6 +26,8 @@ const whiteLabelBrandSchema = new Schema(
     branding: {
       productName: { type: String, required: true, trim: true, minlength: 2, maxlength: 80 },
       companyName: { type: String, required: true, trim: true, minlength: 2, maxlength: 120 },
+      tagline: { type: String, trim: true, default: "", maxlength: 140 },
+      loginSubtitle: { type: String, trim: true, default: "", maxlength: 260 },
       logoUrl: { type: String, trim: true, default: "", maxlength: 2_000 },
       logoDarkUrl: { type: String, trim: true, default: "", maxlength: 2_000 },
       iconUrl: { type: String, trim: true, default: "", maxlength: 2_000 },

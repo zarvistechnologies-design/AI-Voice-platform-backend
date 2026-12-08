@@ -257,6 +257,8 @@ function parseBrandInput(value: unknown, current?: Record<string, unknown>) {
     branding: {
       productName: text(own(branding, "productName") ? branding.productName : currentBranding.productName, "Product name", 2, 80),
       companyName: text(own(branding, "companyName") ? branding.companyName : currentBranding.companyName, "Company name", 2, 120),
+      tagline: optionalText(own(branding, "tagline") ? branding.tagline : currentBranding.tagline, 140),
+      loginSubtitle: optionalText(own(branding, "loginSubtitle") ? branding.loginSubtitle : currentBranding.loginSubtitle, 260),
       logoUrl: validateBrandAssetUrl(own(branding, "logoUrl") ? branding.logoUrl : currentBranding.logoUrl, "Logo URL"),
       logoDarkUrl: validateBrandAssetUrl(own(branding, "logoDarkUrl") ? branding.logoDarkUrl : currentBranding.logoDarkUrl, "Dark logo URL"),
       iconUrl: validateBrandAssetUrl(own(branding, "iconUrl") ? branding.iconUrl : currentBranding.iconUrl, "Icon URL"),
