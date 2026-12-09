@@ -22,6 +22,7 @@ import { formatKnowledgeContext, searchKnowledge } from "./knowledgeService.js";
 import { startOutboundCall } from "./livekitService.js";
 import { acquirePhoneNumberCallAdmission } from "./phoneNumberCallAdmissionService.js";
 import { cleanPhoneNumber, listWabaTemplates, sendWhatsAppMessage } from "./whatsappService.js";
+import { isCustomWhatsAppApiMetadata, sendCustomWhatsAppMessage } from "./customWhatsAppApiService.js";
 import { findWhatsAppConversationForLine } from "./whatsappCoexistenceService.js";
 import { notifyConnectedSlack, syncLeadToConnectedCrms } from "./workflowIntegrationsService.js";
 import { handleCaseStatusAutomationUpdate, processAutomationRuns, triggerCaseAutomations } from "./automationRuntimeService.js";
@@ -366,7 +367,13 @@ export async function dispatchWhatsAppCampaign(campaignId: string): Promise<void
     };
 
     try {
-      const sendRes = await sendWhatsAppMessage(connection.phoneNumberId, connection.accessToken, phone, msgPayload);
+      const sendRes = isCustomWhatsAppApiMetadata(connection.metadata)
+        ? await sendCustomWhatsAppMessage(connection.metadata, connection.accessToken, phone, {
+            ...msgPayload,
+            text: renderedBody,
+            variables: bodyParams.map((p) => p.text),
+          })
+        : await sendWhatsAppMessage(connection.phoneNumberId, connection.accessToken, phone, msgPayload);
 
       let conversation = await findWhatsAppConversationForLine(ownerId, phone, connection.phoneNumberId);
       if (!conversation) {

@@ -5,6 +5,7 @@ import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { HttpError } from "../utils/httpError.js";
 import { env } from "../config/env.js";
 import { cleanPhoneNumber, createWabaTemplate, fetchWhatsAppMediaBytes, sendWhatsAppMessage, uploadWhatsAppTemplateHeaderSample } from "../services/whatsappService.js";
+import { isCustomWhatsAppApiMetadata, sendCustomWhatsAppMessage } from "../services/customWhatsAppApiService.js";
 import {
   connectEcommerceStore,
   disconnectEcommerceStore,
@@ -163,8 +164,16 @@ export async function createWhatsAppTemplate(request: AuthenticatedRequest, resp
   let metaStatus: "APPROVED" | "PENDING" | "REJECTED" = "PENDING";
   let metaTemplateId = "";
   const connection = await getConnectedWhatsAppForOrg(ownerId);
-  if (!connection?.wabaId) throw new HttpError(409, "Connect a WhatsApp Business account before submitting a template to Meta.");
-  if (connection?.wabaId) {
+  const isCustomApi = isCustomWhatsAppApiMetadata(connection?.metadata);
+  if (!connection) {
+    throw new HttpError(409, "Connect a WhatsApp Business account or Third-Party WhatsApp API before creating a template.");
+  }
+  if (isCustomApi) {
+    // Templates for third-party BSPs (Wati, AiSensy, Interakt, etc.) are already
+    // approved in the provider's dashboard; registering them here lets campaigns & automations send them.
+    metaStatus = "APPROVED";
+  } else {
+    if (!connection.wabaId) throw new HttpError(409, "Connect a WhatsApp Business account before submitting a template to Meta.");
     const metaCreated = await createWabaTemplate(connection.wabaId, connection.accessToken, {
       name: sanitizedName,
       category: normalizedCategory,
@@ -990,7 +999,9 @@ export async function sendWhatsAppChatMessage(request: AuthenticatedRequest, res
             },
           }
         : { type: "text" as const, text: trimmedContent };
-  const res = await sendWhatsAppMessage(connection.phoneNumberId, connection.accessToken, conversation.contactPhone, sendPayload);
+  const res = isCustomWhatsAppApiMetadata(connection.metadata)
+    ? await sendCustomWhatsAppMessage(connection.metadata, connection.accessToken, conversation.contactPhone, sendPayload)
+    : await sendWhatsAppMessage(connection.phoneNumberId, connection.accessToken, conversation.contactPhone, sendPayload);
 
   const storedContent = trimmedMediaUrl
     ? `${msgType === "image" ? "🖼️ Image" : `📄 ${filename?.trim() || "Document"}`}: ${trimmedMediaUrl}${trimmedContent ? `\n${trimmedContent}` : ""}`

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { Request, Response } from "express";
 import { recordAutomationWhatsAppStatuses, verifyWhatsAppSignature } from "../services/automationWhatsAppStatusService.js";
 import { processWhatsAppInboundWebhook } from "../services/whatsappWebhookService.js";
@@ -8,6 +9,14 @@ import { HttpError } from "../utils/httpError.js";
 import { decryptSecret, encryptSecret } from "../utils/secretCrypto.js";
 import { invalidateDashboardCache } from "../services/dashboardCacheService.js";
 import { env } from "../config/env.js";
+import {
+  DEFAULT_CUSTOM_WHATSAPP_PAYLOAD,
+  isCustomWhatsAppApiMetadata,
+  renderCustomWhatsAppPayload,
+  sendCustomWhatsAppMessage,
+  validateCustomWhatsAppUrl,
+  type CustomWhatsAppAuthType,
+} from "../services/customWhatsAppApiService.js";
 import {
   exchangeEmbeddedSignupCode,
   getBusinessPortfolios,
@@ -290,6 +299,164 @@ export async function handleEmbeddedSignup(request: AuthenticatedRequest, respon
 }
 
 /**
+ * Connects a Third-Party / Custom WhatsApp API provider (Wati, AiSensy, Interakt, DoubleTick, or any REST BSP).
+ * Encrypts the provider API key with AES-256 and stores the endpoint & JSON payload template.
+ */
+export async function connectCustomWhatsAppApi(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const body = (request.body || {}) as {
+    accountId?: string;
+    providerName?: string;
+    label?: string;
+    displayPhoneNumber?: string;
+    apiUrl?: string;
+    httpMethod?: string;
+    authType?: string;
+    authHeaderName?: string;
+    authQueryParam?: string;
+    apiKey?: string;
+    extraHeaders?: Record<string, string>;
+    payloadTemplate?: string;
+    defaultTemplateName?: string;
+    defaultLanguage?: string;
+    setAsPrimary?: boolean;
+  };
+
+  const providerName = (body.providerName || "").trim() || "Custom WhatsApp API";
+  const apiUrl = validateCustomWhatsAppUrl(String(body.apiUrl || ""));
+  const apiKey = String(body.apiKey || "").trim();
+  const existingAccountId = String(body.accountId || "").trim();
+
+  let existingDoc = null;
+  if (existingAccountId) {
+    existingDoc = await ProviderIntegrationModel.findOne({
+      ownerId,
+      provider: "whatsapp",
+      accountId: existingAccountId,
+    }).select("+secretEncrypted");
+  }
+
+  if (!apiKey && !existingDoc?.secretEncrypted) {
+    throw new HttpError(400, "API Key / Bearer Token is required.");
+  }
+
+  const httpMethod: "POST" | "PUT" = String(body.httpMethod || "POST").toUpperCase() === "PUT" ? "PUT" : "POST";
+  const authTypeRaw = String(body.authType || "bearer").trim().toLowerCase();
+  const authType: CustomWhatsAppAuthType =
+    authTypeRaw === "header" || authTypeRaw === "body" || authTypeRaw === "query"
+      ? authTypeRaw
+      : "bearer";
+  const authHeaderName = String(
+    body.authHeaderName || (authType === "header" ? "X-API-Key" : "Authorization"),
+  ).trim().slice(0, 100);
+  const authQueryParam = String(body.authQueryParam || "apiKey").trim().slice(0, 100);
+  const payloadTemplate = String(body.payloadTemplate || DEFAULT_CUSTOM_WHATSAPP_PAYLOAD).trim();
+  const defaultTemplateName = String(body.defaultTemplateName || "").trim().slice(0, 160);
+  const defaultLanguage = String(body.defaultLanguage || "en").trim().slice(0, 20) || "en";
+
+  const extraHeaders: Record<string, string> = {};
+  if (body.extraHeaders && typeof body.extraHeaders === "object" && !Array.isArray(body.extraHeaders)) {
+    for (const [k, v] of Object.entries(body.extraHeaders)) {
+      const key = k.trim();
+      if (!key || key.length > 100 || /[\r\n:]/.test(key)) continue;
+      extraHeaders[key] = String(v ?? "").trim().slice(0, 1000);
+    }
+  }
+
+  // Dry-run payload template rendering to catch invalid JSON syntax immediately
+  renderCustomWhatsAppPayload(payloadTemplate, {
+    to: "919876543210",
+    toWithPlus: "+919876543210",
+    templateName: defaultTemplateName || "sample_template",
+    language: defaultLanguage,
+    variables: ["Sample"],
+    message: "Sample message",
+    apiKey: "sample_key",
+    displayPhoneNumber: (body.displayPhoneNumber || "").trim(),
+  });
+
+  const existingAccounts = await ProviderIntegrationModel.find({
+    ownerId,
+    provider: "whatsapp",
+    status: "connected",
+  });
+
+  const finalAccountId = existingDoc?.accountId || `custom_api_${randomBytes(6).toString("hex")}`;
+  const isFirstAccount = existingAccounts.length === 0;
+  const existingMeta = (existingDoc?.metadata as Record<string, unknown> | undefined) ?? {};
+  const shouldBePrimary = Boolean(body.setAsPrimary || isFirstAccount || existingMeta.isPrimary);
+
+  if (body.setAsPrimary && existingAccounts.length > 0) {
+    await ProviderIntegrationModel.updateMany(
+      { ownerId, provider: "whatsapp" },
+      { $set: { "metadata.isPrimary": false } },
+    );
+  }
+
+  const displayPhone = (body.displayPhoneNumber || "").trim() || providerName;
+  const label = (body.label || "").trim() || `${providerName} API`;
+  const secretEncrypted = apiKey
+    ? encryptSecret(apiKey)
+    : existingDoc!.secretEncrypted;
+
+  const integrationMetadata: Record<string, unknown> = {
+    connectionType: "custom_api",
+    providerName,
+    apiUrl,
+    httpMethod,
+    authType,
+    authHeaderName,
+    authQueryParam,
+    extraHeaders,
+    payloadTemplate,
+    defaultTemplateName,
+    defaultLanguage,
+    wabaId: "",
+    phoneNumberId: finalAccountId,
+    displayPhoneNumber: displayPhone,
+    verifiedName: providerName,
+    qualityRating: "CUSTOM_API",
+    codeVerificationStatus: "CONNECTED",
+    label,
+    isPrimary: shouldBePrimary,
+    coexistence: false,
+  };
+
+  await ProviderIntegrationModel.findOneAndUpdate(
+    { ownerId, provider: "whatsapp", accountId: finalAccountId },
+    {
+      $set: {
+        accountId: finalAccountId,
+        secretEncrypted,
+        status: "connected",
+        lastVerifiedAt: new Date(),
+        metadata: integrationMetadata,
+      },
+    },
+    { upsert: true, new: true },
+  );
+
+  await invalidateDashboardCache(ownerId);
+
+  response.status(200).json({
+    ok: true,
+    message: `${providerName} WhatsApp API connected successfully.`,
+    phoneDetails: {
+      accountId: finalAccountId,
+      connectionType: "custom_api",
+      providerName,
+      displayPhoneNumber: displayPhone,
+      verifiedName: providerName,
+      label,
+      isPrimary: shouldBePrimary,
+      apiUrl,
+      defaultTemplateName,
+      defaultLanguage,
+    },
+  });
+}
+
+/**
  * Manually triggers Meta's Coexistence smb_app_data sync (contacts + 180-day chat history)
  * for a connected WhatsApp Business App number (valid within 24h of onboarding).
  */
@@ -371,10 +538,16 @@ export async function getWhatsAppStatus(request: AuthenticatedRequest, response:
 
   const accounts = integrations.map((item, idx) => {
     const meta = (item.metadata ?? {}) as Record<string, unknown>;
+    const isCustomApi = isCustomWhatsAppApiMetadata(meta);
     return {
       accountId: item.accountId,
       phoneNumberId: String(meta.phoneNumberId || item.accountId),
       wabaId: String(meta.wabaId || ""),
+      connectionType: isCustomApi ? "custom_api" : "meta",
+      providerName: isCustomApi ? String(meta.providerName || meta.verifiedName || "Custom API") : "Meta Cloud API",
+      apiUrl: isCustomApi ? String(meta.apiUrl || "") : undefined,
+      defaultTemplateName: isCustomApi ? String(meta.defaultTemplateName || "") : undefined,
+      defaultLanguage: isCustomApi ? String(meta.defaultLanguage || "en") : undefined,
       displayPhoneNumber: String(meta.displayPhoneNumber || item.accountId),
       verifiedName: String(meta.verifiedName || "WhatsApp Business"),
       qualityRating: String(meta.qualityRating || "GREEN"),
@@ -391,6 +564,7 @@ export async function getWhatsAppStatus(request: AuthenticatedRequest, response:
   const uniqueWabas = new Map<string, string>();
   for (const integration of integrations) {
     const meta = (integration.metadata ?? {}) as Record<string, unknown>;
+    if (isCustomWhatsAppApiMetadata(meta)) continue;
     const wabaId = String(meta.wabaId || "").trim();
     if (wabaId && !uniqueWabas.has(wabaId)) {
       uniqueWabas.set(wabaId, integration.secretEncrypted || "");
@@ -469,10 +643,13 @@ export async function updateWhatsAppAccount(request: AuthenticatedRequest, respo
  */
 export async function sendWhatsAppTestMessage(request: AuthenticatedRequest, response: Response) {
   const ownerId = orgId(request);
-  const { to, message, fromPhoneNumberId } = request.body as {
+  const { to, message, fromPhoneNumberId, templateName, language, variables } = request.body as {
     to?: string;
     message?: string;
     fromPhoneNumberId?: string;
+    templateName?: string;
+    language?: string;
+    variables?: string[];
   };
 
   if (!to?.trim()) throw new HttpError(400, "Recipient phone number is required.");
@@ -500,21 +677,46 @@ export async function sendWhatsAppTestMessage(request: AuthenticatedRequest, res
 
   const accessToken = decryptSecret(integration.secretEncrypted);
   const phoneNumberId = integration.accountId;
+  const meta = (integration.metadata ?? {}) as Record<string, unknown>;
 
   const defaultText =
     message?.trim() ||
     `✅ *Appointment Confirmation - Vozon Health*\n\nHello! Your appointment has been scheduled successfully.\n\n📅 Date: Tomorrow\n⏰ Time: 11:30 AM\n📍 Clinic: Main Branch\n\nReply to this message if you need to reschedule.`;
 
-  const result = await sendWhatsAppMessage(phoneNumberId, accessToken, to.trim(), {
-    type: "text",
-    text: defaultText,
-  });
+  let result: { messageId: string };
+  if (isCustomWhatsAppApiMetadata(meta)) {
+    const resolvedTemplate = templateName?.trim() || String(meta.defaultTemplateName || "").trim();
+    const resolvedLang = language?.trim() || String(meta.defaultLanguage || "en").trim() || "en";
+    const resolvedVars = Array.isArray(variables) ? variables.map((v) => String(v ?? "")) : [];
+    result = await sendCustomWhatsAppMessage(meta, accessToken, to.trim(), {
+      type: resolvedTemplate ? "template" : "text",
+      text: defaultText,
+      variables: resolvedVars,
+      ...(resolvedTemplate
+        ? {
+            template: {
+              name: resolvedTemplate,
+              language: { code: resolvedLang },
+              ...(resolvedVars.length > 0
+                ? { components: [{ type: "body", parameters: resolvedVars.map((text) => ({ type: "text", text })) }] }
+                : {}),
+            },
+          }
+        : {}),
+    });
+  } else {
+    result = await sendWhatsAppMessage(phoneNumberId, accessToken, to.trim(), {
+      type: "text",
+      text: defaultText,
+    });
+  }
 
   response.status(200).json({
     ok: true,
     messageId: result.messageId,
     sentTo: to.trim(),
     sentFromPhoneNumberId: phoneNumberId,
+    connectionType: isCustomWhatsAppApiMetadata(meta) ? "custom_api" : "meta",
   });
 }
 

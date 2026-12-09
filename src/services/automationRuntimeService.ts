@@ -18,6 +18,7 @@ import { callUsesFailedBranch } from "./automationCallBranch.js";
 import { startOutboundCall } from "./livekitService.js";
 import { acquirePhoneNumberCallAdmission } from "./phoneNumberCallAdmissionService.js";
 import { cleanPhoneNumber, getWhatsAppTemplate, sendWhatsAppMessage } from "./whatsappService.js";
+import { isCustomWhatsAppApiMetadata, sendCustomWhatsAppMessage } from "./customWhatsAppApiService.js";
 import { findWhatsAppConversationForLine } from "./whatsappCoexistenceService.js";
 import { decryptSecret } from "../utils/secretCrypto.js";
 import {
@@ -535,9 +536,36 @@ export async function processAutomationRuns(limit = 20) {
           let sendWarning = "";
           if (integration?.secretEncrypted) {
             const token = decryptSecret(integration.secretEncrypted);
-            const wabaId = String((integration.metadata as Record<string, unknown> | null)?.wabaId ?? "");
+            const integrationMeta = (integration.metadata ?? {}) as Record<string, unknown>;
+            const wabaId = String(integrationMeta.wabaId ?? "");
             try {
-              if (node.config.messageMode !== "ai_dynamic" && wabaId && node.config.templateName) {
+              if (isCustomWhatsAppApiMetadata(integrationMeta)) {
+                const variables = (node.config.bodyVariables || "")
+                  .split(",")
+                  .map((value) => replaceVars(value.trim()))
+                  .filter(Boolean);
+                const templateName = node.config.messageMode !== "ai_dynamic"
+                  ? (node.config.templateName || String(integrationMeta.defaultTemplateName || ""))
+                  : "";
+                const lang = node.config.language || String(integrationMeta.defaultLanguage || "en");
+                const result = await sendCustomWhatsAppMessage(integrationMeta, token, run.contactPhone, {
+                  type: templateName ? "template" : "text",
+                  text: renderedText,
+                  variables,
+                  ...(templateName
+                    ? {
+                        template: {
+                          name: templateName,
+                          language: { code: lang },
+                          ...(variables.length
+                            ? { components: [{ type: "body", parameters: variables.map((text) => ({ type: "text", text })) }] }
+                            : {}),
+                        },
+                      }
+                    : {}),
+                });
+                metaMessageId = result.messageId;
+              } else if (node.config.messageMode !== "ai_dynamic" && wabaId && node.config.templateName) {
                 const metaTemplate = await getWhatsAppTemplate(wabaId, token, node.config.templateName, node.config.language || "en").catch(() => null);
                 if (metaTemplate && metaTemplate.status === "APPROVED" && !whatsAppTemplateIssues(node, metaTemplate).length) {
                   const variables = (node.config.bodyVariables || "")
@@ -565,7 +593,7 @@ export async function processAutomationRuns(limit = 20) {
                 metaMessageId = result.messageId;
               }
             } catch (err) {
-              sendWarning = err instanceof Error ? err.message : "Meta WhatsApp send failed";
+              sendWarning = err instanceof Error ? err.message : "WhatsApp send failed";
               console.warn("Workflow WhatsApp live send failed:", err);
             }
           } else {
@@ -651,10 +679,13 @@ export async function processAutomationRuns(limit = 20) {
             if (waConn?.secretEncrypted) {
               try {
                 const token = decryptSecret(waConn.secretEncrypted);
-                const sent = await sendWhatsAppMessage(waConn.accountId, token, run.contactPhone, {
-                  type: "text",
-                  text: payText,
-                });
+                const waMeta = (waConn.metadata ?? {}) as Record<string, unknown>;
+                const sent = isCustomWhatsAppApiMetadata(waMeta)
+                  ? await sendCustomWhatsAppMessage(waMeta, token, run.contactPhone, { type: "text", text: payText })
+                  : await sendWhatsAppMessage(waConn.accountId, token, run.contactPhone, {
+                      type: "text",
+                      text: payText,
+                    });
                 whatsappMsgId = sent.messageId;
               } catch (err) {
                 console.warn("Payment link WhatsApp dispatch failed:", err);
@@ -886,10 +917,14 @@ export async function processAutomationRuns(limit = 20) {
             let metaMsgId = "";
             if (waConn?.secretEncrypted) {
               try {
-                const sent = await sendWhatsAppMessage(waConn.accountId, decryptSecret(waConn.secretEncrypted), run.contactPhone, {
-                  type: "text",
-                  text: noticeText,
-                });
+                const token = decryptSecret(waConn.secretEncrypted);
+                const waMeta = (waConn.metadata ?? {}) as Record<string, unknown>;
+                const sent = isCustomWhatsAppApiMetadata(waMeta)
+                  ? await sendCustomWhatsAppMessage(waMeta, token, run.contactPhone, { type: "text", text: noticeText })
+                  : await sendWhatsAppMessage(waConn.accountId, token, run.contactPhone, {
+                      type: "text",
+                      text: noticeText,
+                    });
                 metaMsgId = sent.messageId;
                 waNotified = true;
               } catch {

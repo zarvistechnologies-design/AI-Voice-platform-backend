@@ -38,6 +38,7 @@ import {
   removeShopify,
 } from "../controllers/integrationController.js";
 import {
+  connectCustomWhatsAppApi,
   disconnectWhatsApp,
   getWhatsAppStatus,
   handleEmbeddedSignup,
@@ -98,6 +99,7 @@ integrationRouter.get("/:provider/preview", requireRole("owner", "admin"), async
 
 // WhatsApp Integration Routes
 integrationRouter.post("/whatsapp/embedded-signup", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(handleEmbeddedSignup));
+integrationRouter.post("/whatsapp/custom-api", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(connectCustomWhatsAppApi));
 integrationRouter.post("/whatsapp/coexistence/sync", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(syncWhatsAppCoexistenceData));
 integrationRouter.get("/whatsapp/status", asyncHandler(getWhatsAppStatus));
 integrationRouter.patch("/whatsapp/accounts/:phoneNumberId", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(updateWhatsAppAccount));
