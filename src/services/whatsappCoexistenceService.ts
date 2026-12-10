@@ -97,6 +97,26 @@ export function extractWhatsAppMessageContent(msg: RawWebhookMessage, emptyFallb
   }
 }
 
+/** Extracts latitude/longitude coordinates from an inbound WhatsApp location message. */
+export function extractWhatsAppLocation(msg: RawWebhookMessage): {
+  latitude: number;
+  longitude: number;
+  name: string;
+  address: string;
+} | null {
+  const lat = Number(msg.location?.latitude);
+  const lng = Number(msg.location?.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return null;
+  }
+  return {
+    latitude: lat,
+    longitude: lng,
+    name: String(msg.location?.name ?? "").trim(),
+    address: String(msg.location?.address ?? "").trim(),
+  };
+}
+
 /** Extracts Meta Media ID and MIME type for downloadable media attachments. */
 export function extractWhatsAppMediaInfo(msg: RawWebhookMessage): { mediaId: string; mediaMimeType: string } {
   const media =

@@ -22,6 +22,7 @@ import {
 } from "./whatsappFlowBuilderService.js";
 import {
   createDedupedWhatsAppMessage,
+  extractWhatsAppLocation,
   extractWhatsAppMediaInfo,
   extractWhatsAppMessageContent,
   findWhatsAppConversationForLine,
@@ -934,11 +935,21 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     ? nodes.find((n) => n.id === conversation.activeFlowNodeId)
                     : nodes.find((n) => n.type === "trigger") || nodes[0];
 
+                  const sharedLocation = extractWhatsAppLocation(msg);
+                  const interactiveReplyId = String(
+                    msg.interactive?.list_reply?.id || msg.interactive?.button_reply?.id || "",
+                  ).trim();
                   const flowCtx: Record<string, string> = {
                     ...((conversation.activeFlowContext as Record<string, string> | undefined) || {}),
                     ...(referralAdId ? { adSourceId: referralAdId } : {}),
                     ...(referralHeadline ? { adHeadline: referralHeadline } : {}),
                     ...(referralCtwaClid ? { ctwaClid: referralCtwaClid } : {}),
+                    ...(sharedLocation ? {
+                      latitude: String(sharedLocation.latitude),
+                      longitude: String(sharedLocation.longitude),
+                      ...(sharedLocation.address || sharedLocation.name ? { location_address: sharedLocation.address || sharedLocation.name } : {}),
+                    } : {}),
+                    ...(interactiveReplyId ? { selected_option_id: interactiveReplyId } : {}),
                   };
 
                   const replySegments: string[] = [];
@@ -961,18 +972,27 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     if (currentNode.type === "message") {
                       touchedNodeIds.add(currentNode.id);
                       flowCtx[`choice_${currentNode.id}`] = content;
+                      if (interactiveReplyId) {
+                        flowCtx[`choice_${currentNode.id}_id`] = interactiveReplyId;
+                      }
                       flowCtx.selectedOption = content;
                       currentNode = nextNodeAfter(currentNode.id, content);
                       if (currentNode?.type === "condition" && !isNonWaitingConditionNode(currentNode)) {
                         touchedNodeIds.add(currentNode.id);
                         flowCtx[`choice_${currentNode.id}`] = content;
+                        if (interactiveReplyId) {
+                          flowCtx[`choice_${currentNode.id}_id`] = interactiveReplyId;
+                        }
                         currentNode = nextNodeAfter(currentNode.id, content);
                       }
                     } else if (currentNode.type === "delay") {
                       touchedNodeIds.add(currentNode.id);
                       currentNode = nextNodeAfter(currentNode.id, content);
                     } else if (currentNode.type === "form") {
-                      const validation = validateFormInput(currentNode, content);
+                      const formInput = currentNode.validationType === "location"
+                        ? (sharedLocation ? `${sharedLocation.latitude},${sharedLocation.longitude}` : "")
+                        : content;
+                      const validation = validateFormInput(currentNode, formInput);
                       if (!validation.valid) {
                         const priorChoiceId = findChoiceBeforeForm(nodes, edges, currentNode.id, content);
                         if (priorChoiceId) {
@@ -1057,6 +1077,9 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     } else {
                       touchedNodeIds.add(currentNode.id);
                       flowCtx[`choice_${currentNode.id || "step"}`] = content;
+                      if (interactiveReplyId) {
+                        flowCtx[`choice_${currentNode.id || "step"}_id`] = interactiveReplyId;
+                      }
                       currentNode = nextNodeAfter(currentNode.id, content);
                     }
                   } else if (!resumedFlow && currentNode?.type === "trigger") {
