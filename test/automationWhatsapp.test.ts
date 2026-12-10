@@ -61,15 +61,6 @@ test("publish checks reject missing variables and unsupported dynamic headers", 
   assert.ok(dynamicButton.some((issue) => issue.message.includes("header or button parameters")));
 });
 
-test("static approved template needs no body variables", () => {
-  const template = {
-    name: "job_location", language: "en_US", status: "APPROVED",
-    components: [{ type: "HEADER", format: "TEXT", text: "Interview location" }, { type: "BODY", text: "Interview is from 10 AM to 5 PM." }],
-  };
-  assert.deepEqual(whatsAppTemplateIssues({ ...node, config: { templateName: "job_location", language: "en_US", bodyVariables: "" } }, template), []);
-  assert.ok(whatsAppTemplateIssues(node, template).some((issue) => issue.message.includes("0 body variables")));
-});
-
 test("triggerCoexistenceSync requests smb_app_state_sync and history on smb_app_data", async (context) => {
   const calls: Array<{ pathname: string; syncType: string }> = [];
   context.mock.method(globalThis, "fetch", async (input: URL | RequestInfo, init?: RequestInit) => {

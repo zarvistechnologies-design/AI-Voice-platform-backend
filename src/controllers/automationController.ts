@@ -433,8 +433,6 @@ function buildAgenticFallbackDraft(
   defaultAgentId: string,
   defaultPhoneId: string,
   defaultTemplateName: string,
-  defaultTemplateLanguage: string,
-  defaultTemplateBodyVariables: string,
 ) {
   const lower = promptText.toLowerCase();
   const isCaseFlow = lower.includes("support case") || lower.includes("sla") || lower.includes("ticket");
@@ -544,8 +542,8 @@ function buildAgenticFallbackDraft(
       config: {
         messageMode: defaultTemplateName ? "template" : "ai_dynamic",
         templateName: defaultTemplateName || "appointment_confirmation_v1",
-        language: defaultTemplateLanguage,
-        bodyVariables: defaultTemplateBodyVariables,
+        language: "en",
+        bodyVariables: "{{name}}, {{phone}}",
         aiPrompt: "Greet the lead warmly, share key highlights, and ask if they'd like a quick call or demo.",
       },
     },
@@ -679,11 +677,7 @@ export async function generateAutomation(request: AuthenticatedRequest, response
 
   const defaultAgentId = liveAgent ? String(liveAgent._id) : "auto";
   const defaultPhoneId = readyPhone ? String(readyPhone._id) : "auto";
-  const defaultTemplateName = approvedTemplate?.name || "";
-  const defaultTemplateLanguage = approvedTemplate?.language || "en";
-  const bodyPlaceholders = Array.from((approvedTemplate?.bodyText || "").matchAll(/\{\{(\d+)\}\}/g), (match) => Number(match[1]));
-  const bodyVariableCount = bodyPlaceholders.length ? Math.max(...bodyPlaceholders) : 0;
-  const defaultTemplateBodyVariables = Array.from({ length: bodyVariableCount }, (_, index) => index === 0 ? "{{name}}" : index === 1 ? "{{phone}}" : "").join(", ");
+  const defaultTemplateName = approvedTemplate?.name || "appointment_confirmation_v1";
 
   let draft: ReturnType<typeof parseDraft> | null = null;
 
@@ -701,7 +695,7 @@ export async function generateAutomation(request: AuthenticatedRequest, response
           messages: [
             {
               role: "system",
-              content: `Return JSON with exactly {name,description,graph:{schemaVersion:1,nodes:[{id,type,title,x,y,config}],edges:[{id,source,target,sourceHandle}]}}. Supported types: trigger,call,whatsapp,decision,condition,wait,crm,calendar,payment,case,sms,end. Use a finite left-to-right graph, one trigger, at least one end, no cycles. Coordinates 0-10000. All config values strings. For trigger use {event:'manual',consentConfirmed:'true'} or webhook/whatsapp_inbound/whatsapp_form_submitted/missed_call/contact_added/case_created/case_resolved. For call use {agentId:'${defaultAgentId}',phoneNumberId:'${defaultPhoneId}',windowStart:'09:00',windowEnd:'20:00',timezone:'Asia/Kolkata',maxRetries:'2',retryDelayMinutes:'15'}. For whatsapp use {messageMode:'template',templateName:'${defaultTemplateName}',language:'${defaultTemplateLanguage}',bodyVariables:'${defaultTemplateBodyVariables}'} only when a template name is available; otherwise use messageMode:'ai_dynamic' with aiPrompt. For decision use {decisionType:'agentic',agentGoal:'...'}. For condition use conditionType in outcome/whatsapp_status/whatsapp_reply_contains/whatsapp_reply_equals/has_replied/payment_paid/case_status/case_priority/contact_tag. For case (Support Case ticket) use {subject:'Support issue for {{name}}',category:'Support',priority:'high',notifyCustomer:'true'}. For crm use {crmStage:'Qualified',crmTag:'AI-Qualified'}. For calendar use {calendarTitle:'AI Consultation',durationMinutes:'30'}. For payment (Razorpay Payment Link sent via WhatsApp) use {amount:'999',currency:'INR',description:'Booking Fee',sendWhatsApp:'true'}. For wait set minutes between 1 and 43200 and optional waitMode:'duration'|'whatsapp_reply'|'payment_paid'|'case_resolved'. Decision branches: interested, callback, not_interested, unknown. Call branches: default, failed. Condition branches: yes, no. Other outgoing edges: default.`,
+              content: `Return JSON with exactly {name,description,graph:{schemaVersion:1,nodes:[{id,type,title,x,y,config}],edges:[{id,source,target,sourceHandle}]}}. Supported types: trigger,call,whatsapp,decision,condition,wait,crm,calendar,payment,case,sms,end. Use a finite left-to-right graph, one trigger, at least one end, no cycles. Coordinates 0-10000. All config values strings. For trigger use {event:'manual',consentConfirmed:'true'} or webhook/whatsapp_inbound/whatsapp_form_submitted/missed_call/contact_added/case_created/case_resolved. For call use {agentId:'${defaultAgentId}',phoneNumberId:'${defaultPhoneId}',windowStart:'09:00',windowEnd:'20:00',timezone:'Asia/Kolkata',maxRetries:'2',retryDelayMinutes:'15'}. For whatsapp use {messageMode:'template',templateName:'${defaultTemplateName}',language:'en',bodyVariables:'{{name}}, {{phone}}'} or messageMode:'ai_dynamic' with aiPrompt. For decision use {decisionType:'agentic',agentGoal:'...'}. For condition use conditionType in outcome/whatsapp_status/whatsapp_reply_contains/whatsapp_reply_equals/has_replied/payment_paid/case_status/case_priority/contact_tag. For case (Support Case ticket) use {subject:'Support issue for {{name}}',category:'Support',priority:'high',notifyCustomer:'true'}. For crm use {crmStage:'Qualified',crmTag:'AI-Qualified'}. For calendar use {calendarTitle:'AI Consultation',durationMinutes:'30'}. For payment (Razorpay Payment Link sent via WhatsApp) use {amount:'999',currency:'INR',description:'Booking Fee',sendWhatsApp:'true'}. For wait set minutes between 1 and 43200 and optional waitMode:'duration'|'whatsapp_reply'|'payment_paid'|'case_resolved'. Decision branches: interested, callback, not_interested, unknown. Call branches: default, failed. Condition branches: yes, no. Other outgoing edges: default.`,
             },
             { role: "user", content: prompt.data },
           ],
@@ -719,7 +713,7 @@ export async function generateAutomation(request: AuthenticatedRequest, response
 
   if (!draft) {
     draft = parseDraft(
-      buildAgenticFallbackDraft(prompt.data, defaultAgentId, defaultPhoneId, defaultTemplateName, defaultTemplateLanguage, defaultTemplateBodyVariables),
+      buildAgenticFallbackDraft(prompt.data, defaultAgentId, defaultPhoneId, defaultTemplateName),
     );
   }
 

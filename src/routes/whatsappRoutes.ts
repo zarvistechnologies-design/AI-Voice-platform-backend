@@ -12,7 +12,6 @@ import {
   uploadWhatsAppTemplateHeader,
   createWhatsAppTemplate,
   syncWhatsAppTemplates,
-  sendWhatsAppTemplateTest,
   deleteWhatsAppTemplate,
   listWhatsAppContactGroups,
   createWhatsAppContactGroup,
@@ -77,7 +76,6 @@ const templateHeaderUpload = multer({
 whatsappRouter.post("/templates/header-sample", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, templateHeaderUpload.single("file"), asyncHandler(uploadWhatsAppTemplateHeader));
 whatsappRouter.post("/templates", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(createWhatsAppTemplate));
 whatsappRouter.post("/templates/sync", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(syncWhatsAppTemplates));
-whatsappRouter.post("/templates/:id/test-send", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(sendWhatsAppTemplateTest));
 whatsappRouter.delete("/templates/:id", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(deleteWhatsAppTemplate));
 
 // 2. Contact Groups & Contacts
