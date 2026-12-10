@@ -205,6 +205,49 @@ export async function syncWhatsAppTemplates(request: AuthenticatedRequest, respo
   response.status(200).json({ ok: true, synced, templates });
 }
 
+export async function sendWhatsAppTemplateTest(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  if (!Types.ObjectId.isValid(request.params.id)) throw new HttpError(400, "Invalid template ID.");
+  const template = await WhatsAppTemplateModel.findOne({ _id: request.params.id, ownerId });
+  if (!template) throw new HttpError(404, "Template not found.");
+  if (template.status !== "APPROVED") throw new HttpError(400, "Only approved templates can be sent.");
+
+  const { to, bodyVariables } = (request.body ?? {}) as { to?: unknown; bodyVariables?: unknown };
+  if (typeof to !== "string" || !to.trim()) throw new HttpError(400, "Recipient phone number is required.");
+  if (template.headerType !== "NONE" && template.headerType !== "TEXT") {
+    throw new HttpError(400, "This template has a media header. A media URL is required to send it.");
+  }
+  if (/\{\{\d+\}\}/.test(template.headerText || "")) {
+    throw new HttpError(400, "This template has a variable header, which the test form does not support yet.");
+  }
+
+  const variableNumbers = [...new Set([...template.bodyText.matchAll(/\{\{(\d+)\}\}/g)].map((match) => Number(match[1])))].sort((a, b) => a - b);
+  const values = bodyVariables && typeof bodyVariables === "object" && !Array.isArray(bodyVariables)
+    ? bodyVariables as Record<string, unknown>
+    : {};
+  if (variableNumbers.some((number, index) => number !== index + 1 || typeof values[String(number)] !== "string" || !String(values[String(number)]).trim())) {
+    throw new HttpError(400, "Enter a value for every template body variable.");
+  }
+
+  const connection = await getConnectedWhatsAppForOrg(ownerId);
+  if (!connection) throw new HttpError(409, "Connect a WhatsApp Business number before sending a template.");
+  if (cleanPhoneNumber(to) === cleanPhoneNumber(connection.displayPhoneNumber)) {
+    throw new HttpError(400, "Use a different WhatsApp number for the recipient. The connected business number cannot message itself.");
+  }
+  const components = variableNumbers.length
+    ? [{ type: "body", parameters: variableNumbers.map((number) => ({ type: "text", text: String(values[String(number)]).trim() })) }]
+    : [];
+  const result = await sendWhatsAppMessage(connection.phoneNumberId, connection.accessToken, to, {
+    type: "template",
+    template: {
+      name: template.name,
+      language: { code: template.language },
+      ...(components.length ? { components } : {}),
+    },
+  });
+  response.status(200).json({ ok: true, messageId: result.messageId, sentFromPhoneNumberId: connection.phoneNumberId });
+}
+
 export async function deleteWhatsAppTemplate(request: AuthenticatedRequest, response: Response) {
   const ownerId = orgId(request);
   const { id } = request.params;

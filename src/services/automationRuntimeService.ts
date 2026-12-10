@@ -525,10 +525,7 @@ export async function processAutomationRuns(limit = 20) {
             });
             renderedText = replaceVars(renderedText);
           } else {
-            renderedText = replaceVars(
-              node.config.aiPrompt ||
-              `Hello ${run.contactName || "Customer"}, thank you for connecting with us! Reply to this message to continue.`,
-            );
+            renderedText = node.config.templateName || "WhatsApp template";
           }
 
           let metaMessageId = "";
@@ -538,25 +535,24 @@ export async function processAutomationRuns(limit = 20) {
             const wabaId = String((integration.metadata as Record<string, unknown> | null)?.wabaId ?? "");
             try {
               if (node.config.messageMode !== "ai_dynamic" && wabaId && node.config.templateName) {
-                const metaTemplate = await getWhatsAppTemplate(wabaId, token, node.config.templateName, node.config.language || "en").catch(() => null);
-                if (metaTemplate && metaTemplate.status === "APPROVED" && !whatsAppTemplateIssues(node, metaTemplate).length) {
-                  const variables = (node.config.bodyVariables || "")
-                    .split(",")
-                    .map((value) => replaceVars(value.trim()))
-                    .filter(Boolean);
-                  const components = variables.length ? [{ type: "body", parameters: variables.map((text) => ({ type: "text", text })) }] : undefined;
-                  const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
-                    type: "template",
-                    template: { name: node.config.templateName, language: { code: node.config.language || "en" }, components },
-                  });
-                  metaMessageId = result.messageId;
-                } else {
-                  const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
-                    type: "text",
-                    text: renderedText,
-                  });
-                  metaMessageId = result.messageId;
-                }
+                const language = node.config.language || localTemplate?.language || "en";
+                const metaTemplate = await getWhatsAppTemplate(wabaId, token, node.config.templateName, language);
+                if (!metaTemplate) throw new Error(`Template ${node.config.templateName} was not found in Meta with language ${language}.`);
+                if (metaTemplate.status !== "APPROVED") throw new Error(`Template ${node.config.templateName} is ${metaTemplate.status} in Meta.`);
+                const templateIssues = whatsAppTemplateIssues(node, metaTemplate);
+                if (templateIssues.length) throw new Error(templateIssues.map((issue) => issue.message).join(" "));
+                const variables = (node.config.bodyVariables || "")
+                  .split(",")
+                  .map((value) => replaceVars(value.trim()))
+                  .filter(Boolean);
+                const components = variables.length ? [{ type: "body", parameters: variables.map((text) => ({ type: "text", text })) }] : undefined;
+                const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
+                  type: "template",
+                  template: { name: node.config.templateName, language: { code: metaTemplate.language }, components },
+                });
+                metaMessageId = result.messageId;
+              } else if (node.config.messageMode !== "ai_dynamic") {
+                throw new Error("Choose an approved template and connect a WhatsApp Business account with a valid WABA ID.");
               } else {
                 const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
                   type: "text",
@@ -572,8 +568,8 @@ export async function processAutomationRuns(limit = 20) {
             sendWarning = "No connected WhatsApp Business account in workspace";
           }
 
-          const deliveredLive = Boolean(metaMessageId);
-          const recordedMsgId = metaMessageId || `unsent_${Date.now()}`;
+          if (!metaMessageId) throw new Error(sendWarning || "Meta did not accept the WhatsApp message.");
+          const recordedMsgId = metaMessageId;
 
           // Also record in WhatsApp Live Chat conversation so staff can see it
           const cleanPhone = cleanPhoneNumber(run.contactPhone);
@@ -594,7 +590,7 @@ export async function processAutomationRuns(limit = 20) {
             recipientPhone: cleanPhone,
             type: node.config.messageMode === "ai_dynamic" ? "text" : "template",
             content: renderedText,
-            status: deliveredLive ? "delivered" : "failed",
+            status: "sent",
             metaMessageId: recordedMsgId,
           });
 
@@ -602,20 +598,13 @@ export async function processAutomationRuns(limit = 20) {
           run.whatsappSentAt = new Date();
           run.context = {
             ...(run.context as Record<string, unknown>),
-            whatsappStatus: deliveredLive ? "delivered" : "failed",
+            whatsappStatus: "sent",
             whatsappMessageId: recordedMsgId,
-            ...(sendWarning ? { whatsappError: sendWarning } : {}),
           };
-          run.steps.push(
-            step(
-              node,
-              deliveredLive
-                ? `WhatsApp sent (${node.config.templateName || "AI Message"}): ${recordedMsgId}`
-                : `WhatsApp not sent to Meta (${sendWarning}) — logged in inbox`,
-              deliveredLive ? "completed" : "failed",
-            ),
-          );
-          run.currentNodeId = edgeTarget(graph, node.id, "default");
+          run.steps.push(step(node, `WhatsApp accepted by Meta (${node.config.templateName || "AI Message"}): ${recordedMsgId}; awaiting delivery`, "waiting"));
+          run.status = "waiting"; run.waitKind = "whatsapp_delivery"; run.dueAt = new Date(Date.now() + 15_000);
+          run.actionType = ""; run.actionNodeId = ""; run.leaseUntil = null;
+          await run.save(); continue;
         } else if (node.type === "payment") {
           const amount = Number(node.config.amount || 999);
           const currency = (node.config.currency || "INR").toUpperCase();
