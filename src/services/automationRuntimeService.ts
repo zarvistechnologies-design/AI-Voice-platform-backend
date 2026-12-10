@@ -56,6 +56,46 @@ function outcomeFromCall(call: { structuredOutput?: unknown; tags?: string[]; tr
   });
 }
 
+export function extractCallAutomationContext(call: {
+  _id?: unknown;
+  structuredOutput?: unknown;
+  tags?: string[];
+  transcript?: Array<{ role?: string; text?: string }>;
+  callbackRequested?: boolean;
+  callbackDetails?: { reason?: string } | null;
+  voicemailDetected?: boolean;
+  status: string;
+  endReason?: string;
+} | null) {
+  const outcome = call ? outcomeFromCall(call) : "unknown";
+  const structured = (call?.structuredOutput && typeof call.structuredOutput === "object")
+    ? (call.structuredOutput as Record<string, unknown>)
+    : null;
+  const transcriptSnippet = (call?.transcript ?? [])
+    .map((turn) => {
+      const text = (turn.text ?? "").trim();
+      if (!text) return "";
+      return `${turn.role === "user" ? "Customer" : "Assistant"}: ${text}`;
+    })
+    .filter(Boolean)
+    .slice(-6)
+    .join("\n")
+    .slice(-1200);
+  const callSummaryParts = [
+    structured?.summary,
+    structured?.callSummary,
+    structured?.notes,
+    call?.callbackDetails?.reason,
+  ].map((value) => String(value ?? "").trim()).filter(Boolean);
+  if (transcriptSnippet) callSummaryParts.push(transcriptSnippet);
+  const callSummary = callSummaryParts.join("\n").slice(-1600);
+  return {
+    outcome,
+    ...(call?._id ? { callId: String(call._id) } : {}),
+    ...(callSummary ? { callSummary } : {}),
+  };
+}
+
 export async function recoverExpiredAutomationRuns(now = new Date()) {
   const expired = { status: "running", leaseUntil: { $lt: now } };
   // A recorded call ID can be observed after a crash without placing another call.
@@ -195,28 +235,7 @@ export async function processAutomationRuns(limit = 20) {
           if (!call?.terminalFinalizedAt && call && Date.now() - new Date(callStartedAt).getTime() < 24 * 60 * 60 * 1000) {
             run.status = "waiting"; run.dueAt = new Date(Date.now() + 15_000); run.leaseUntil = null; await run.save(); continue;
           }
-          const outcome = call ? outcomeFromCall(call) : "unknown";
-          const structured = (call?.structuredOutput && typeof call.structuredOutput === "object")
-            ? (call.structuredOutput as Record<string, unknown>)
-            : null;
-          const transcriptSnippet = (call?.transcript ?? [])
-            .map((turn) => {
-              const text = (turn.text ?? "").trim();
-              if (!text) return "";
-              return `${turn.role === "user" ? "Customer" : "Assistant"}: ${text}`;
-            })
-            .filter(Boolean)
-            .slice(-6)
-            .join("\n")
-            .slice(-1200);
-          const callSummaryParts = [
-            structured?.summary,
-            structured?.callSummary,
-            structured?.notes,
-            call?.callbackDetails?.reason,
-          ].map((value) => String(value ?? "").trim()).filter(Boolean);
-          if (transcriptSnippet) callSummaryParts.push(transcriptSnippet);
-          const callSummary = callSummaryParts.join("\n").slice(-1600);
+          const { outcome, callSummary = "" } = extractCallAutomationContext(call);
           const prevCtx = (run.context as Record<string, unknown>) || {};
           const attemptsMap = (prevCtx.callAttemptsByNode && typeof prevCtx.callAttemptsByNode === "object")
             ? { ...(prevCtx.callAttemptsByNode as Record<string, number>) }

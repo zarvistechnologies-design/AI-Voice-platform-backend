@@ -84,13 +84,21 @@ export async function validateAutomation(ownerId: string, graph: AutomationGraph
     const required = node.type === "decision" ? ["interested", "callback", "not_interested", "unknown"] : node.type === "condition" ? ["yes", "no"] : node.type === "call" ? ["default", "failed"] : node.type === "end" ? [] : ["default"];
     for (const handle of required) if (!outgoing.some((edge) => edge.sourceHandle === handle)) issues.push({ nodeId: node.id, message: `Connect the ${handle.replaceAll("_", " ")} branch.` });
     if (node.type === "trigger") {
-      if (!["manual", "contact_added", "missed_call", "whatsapp_inbound", "whatsapp_form_submitted", "webhook", "case_created", "case_resolved"].includes(node.config.event ?? "")) issues.push({ nodeId: node.id, message: "Select a supported start event." });
+      if (!["manual", "contact_added", "missed_call", "call_completed", "whatsapp_inbound", "whatsapp_form_submitted", "webhook", "case_created", "case_resolved"].includes(node.config.event ?? "")) issues.push({ nodeId: node.id, message: "Select a supported start event." });
       if (node.config.event === "contact_added") {
         if (!node.config.campaignId || (node.config.campaignId !== "all" && !await CampaignModel.exists({ _id: node.config.campaignId, ownerId }).catch(() => null))) issues.push({ nodeId: node.id, message: "Choose a campaign in this workspace. Only newly imported leads with confirmed workflow consent will start." });
       }
       if (node.config.event === "missed_call") {
         if (!node.config.phoneNumberId || !await PhoneNumberModel.exists({ _id: node.config.phoneNumberId, ownerId, status: "Ready", direction: { $in: ["Inbound", "Both"] } }).catch(() => null)) issues.push({ nodeId: node.id, message: "Choose a ready inbound phone number." });
         if (node.config.consentConfirmed !== "true") issues.push({ nodeId: node.id, message: "Confirm that contacts from this inbound number may receive workflow follow-up." });
+      }
+      if (node.config.event === "call_completed") {
+        const callDirection = node.config.callDirection || "all";
+        if (!["all", "inbound", "outbound"].includes(callDirection)) issues.push({ nodeId: node.id, message: "Choose All calls, Inbound only, or Outbound & campaigns." });
+        if (node.config.agentId && node.config.agentId !== "all" && !await VoiceAgentModel.exists({ _id: node.config.agentId, ownerId }).catch(() => null)) issues.push({ nodeId: node.id, message: "Choose a valid voice agent in this workspace (or All agents)." });
+        if (node.config.phoneNumberId && node.config.phoneNumberId !== "all" && !await PhoneNumberModel.exists({ _id: node.config.phoneNumberId, ownerId }).catch(() => null)) issues.push({ nodeId: node.id, message: "Choose a valid phone number in this workspace (or All numbers)." });
+        if (node.config.campaignId && node.config.campaignId !== "all" && !await CampaignModel.exists({ _id: node.config.campaignId, ownerId }).catch(() => null)) issues.push({ nodeId: node.id, message: "Choose a valid campaign in this workspace (or All campaigns)." });
+        if (node.config.consentConfirmed !== "true") issues.push({ nodeId: node.id, message: "Confirm that callers may receive workflow follow-up after calls complete." });
       }
       if (node.config.event === "whatsapp_inbound" || node.config.event === "whatsapp_form_submitted") {
         if (node.config.consentConfirmed !== "true") issues.push({ nodeId: node.id, message: "Confirm that WhatsApp contacts may receive workflow follow-up." });
