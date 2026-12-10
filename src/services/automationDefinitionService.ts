@@ -134,14 +134,27 @@ export async function validateAutomation(ownerId: string, graph: AutomationGraph
       }
       if (!isAiMode && verifyTemplates && node.config.templateName) {
         const localTemplate = await WhatsAppTemplateModel.findOne({ ownerId, name: node.config.templateName }).catch(() => null);
-        if (!localTemplate && whatsAppIntegration?.secretEncrypted) {
+        if (localTemplate) {
+          if (localTemplate.status !== "APPROVED") issues.push({ nodeId: node.id, message: "The selected WhatsApp template is not approved." });
+          if (node.config.language !== localTemplate.language) issues.push({ nodeId: node.id, message: `Set the template language to ${localTemplate.language}.` });
+          const placeholders = Array.from(localTemplate.bodyText.matchAll(/\{\{(\d+)\}\}/g), (match) => Number(match[1]));
+          const requiredCount = placeholders.length ? Math.max(...placeholders) : 0;
+          const providedCount = (node.config.bodyVariables || "").split(",").map((value) => value.trim()).filter(Boolean).length;
+          if (providedCount !== requiredCount) issues.push({ nodeId: node.id, message: `This template requires ${requiredCount} body variable${requiredCount === 1 ? "" : "s"}; map exactly that many values.` });
+          if (!["NONE", "TEXT"].includes(localTemplate.headerType) || /\{\{\d+\}\}/.test(localTemplate.headerText || "") || localTemplate.buttons.some((button) => /\{\{\d+\}\}/.test(button.value || ""))) {
+            issues.push({ nodeId: node.id, message: "This template needs header or button parameters that this workflow block does not support." });
+          }
+        } else if (whatsAppIntegration?.secretEncrypted) {
           try {
             const wabaId = String((whatsAppIntegration.metadata as Record<string, unknown> | null)?.wabaId ?? "");
             const template = await getWhatsAppTemplate(wabaId, decryptSecret(whatsAppIntegration.secretEncrypted), node.config.templateName, node.config.language || "en");
             if (!template || template.status !== "APPROVED") issues.push({ nodeId: node.id, message: "Choose a template that is approved in your WhatsApp workspace or Meta account." });
+            else issues.push(...whatsAppTemplateIssues(node, template));
           } catch {
-            // Allow fallback if Meta Graph API is unreachable and template name is provided
+            issues.push({ nodeId: node.id, message: "Could not verify the template with Meta. Try again before publishing." });
           }
+        } else {
+          issues.push({ nodeId: node.id, message: "Connect WhatsApp and sync an approved template before publishing." });
         }
       }
     }
