@@ -18,7 +18,8 @@ import { processScheduledCallbacks } from "./services/scheduledCallbackService.j
 import { processAutomationRuns } from "./services/automationRuntimeService.js";
 import { processAutomationTriggers } from "./services/automationTriggerService.js";
 import { processScheduledWhatsAppCampaigns, processWhatsAppCaseSlaEscalations } from "./services/whatsappProductionService.js";
-import { processDueWhatsAppFlowDelays } from "./services/whatsappWebhookService.js";
+import { processDueWhatsAppFlowDelays, processDueWhatsAppInactivityFollowUps } from "./services/whatsappWebhookService.js";
+import { processPhoneNumberRenewalsAndReleases } from "./services/phoneNumberLifecycleService.js";
 
 async function bootstrap() {
   validateEnvironment();
@@ -108,6 +109,15 @@ async function bootstrap() {
     void processDueWhatsAppFlowDelays().catch((error) => console.error("WhatsApp flow delay worker failed.", error));
   }, 15_000);
   waFlowDelayTimer.unref();
+  const waFollowUpTimer = setInterval(() => {
+    void processDueWhatsAppInactivityFollowUps().catch((error) => console.error("WhatsApp inactivity follow-up worker failed.", error));
+  }, 60_000);
+  waFollowUpTimer.unref();
+  const phoneLifecycleTimer = setInterval(() => {
+    void processPhoneNumberRenewalsAndReleases().catch((error) => console.error("Phone number lifecycle worker failed.", error));
+  }, 15 * 60_000);
+  phoneLifecycleTimer.unref();
+  void processPhoneNumberRenewalsAndReleases().catch((error) => console.error("Phone number lifecycle startup check failed.", error));
 
   let shuttingDown = false;
   async function shutdown(signal: string) {
@@ -124,6 +134,8 @@ async function bootstrap() {
     clearInterval(whiteLabelDomainTimer);
     clearInterval(inactivityNudgeTimer);
     clearInterval(waFlowDelayTimer);
+    clearInterval(waFollowUpTimer);
+    clearInterval(phoneLifecycleTimer);
     await exotelVoicebot.close().catch((error) => {
       console.error("Exotel Voicebot shutdown failed.", error);
     });

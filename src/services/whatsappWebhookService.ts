@@ -1325,14 +1325,49 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                   };
 
                   // Collapse quick multi-part customer messages into one coherent assistant reply.
-                  await new Promise((resolve) => setTimeout(resolve, 1_200));
+                  const replyDelayMs = Math.max(
+                    0,
+                    Math.min(30_000, Number(activeCustomAgent?.replyDelayMs ?? 1_200)),
+                  );
+                  if (replyDelayMs > 0) {
+                    await new Promise((resolve) => setTimeout(resolve, replyDelayMs));
+                  }
                   if (!(await isLatestInboundMessage())) continue;
+
+                  const lastOutboundMsg = await WhatsAppMessageModel.findOne({
+                    ownerId,
+                    conversationId: conversation._id,
+                    direction: "outbound",
+                  })
+                    .sort({ createdAt: -1 })
+                    .select("createdAt")
+                    .lean();
+                  const pendingInboundFilter: Record<string, unknown> = {
+                    ownerId,
+                    conversationId: conversation._id,
+                    direction: "inbound",
+                  };
+                  if (lastOutboundMsg?.createdAt) {
+                    pendingInboundFilter.createdAt = { $gt: lastOutboundMsg.createdAt };
+                  }
+                  const pendingInbounds = await WhatsAppMessageModel.find(pendingInboundFilter)
+                    .sort({ createdAt: 1 })
+                    .limit(10)
+                    .select("content")
+                    .lean();
+                  const batchedUserMessage =
+                    pendingInbounds.length > 1
+                      ? pendingInbounds
+                          .map((m) => String(m.content || "").trim())
+                          .filter(Boolean)
+                          .join("\n")
+                      : content;
 
                   const rawAiReply = await generateWhatsAppAiReply({
                     ownerId,
                     conversationId: String(conversation._id),
                     contactName: profileName || conversation.contactName || "Customer",
-                    userMessage: content,
+                    userMessage: batchedUserMessage || content,
                     voiceAgentId: activeCustomAgent?.voiceAgentId || agentConfig?.voiceAgentId,
                     welcomeMessage: resolvedWelcome,
                     customAgentName: activeCustomAgent?.name,
@@ -2252,6 +2287,133 @@ export async function processDueWhatsAppFlowDelays(limit = 50): Promise<{ proces
     }
   } finally {
     flowDelayWorkerRunning = false;
+  }
+  return { processed };
+}
+
+let inactivityFollowUpWorkerRunning = false;
+
+export async function processDueWhatsAppInactivityFollowUps(limit = 30): Promise<{ processed: number }> {
+  if (inactivityFollowUpWorkerRunning) return { processed: 0 };
+  inactivityFollowUpWorkerRunning = true;
+  let processed = 0;
+  try {
+    const enabledAgents = await WhatsAppCustomAgentModel.find({
+      status: "live",
+      autoReply: true,
+      "inactivityFollowUp.enabled": true,
+    }).lean();
+    if (enabledAgents.length === 0) return { processed: 0 };
+
+    const nowMs = Date.now();
+    const metaWindowStart = new Date(nowMs - 23 * 60 * 60_000);
+
+    for (const agent of enabledAgents) {
+      if (processed >= limit) break;
+      const delayMinutes = Math.max(5, Math.min(1440, Number(agent.inactivityFollowUp?.delayMinutes || 30)));
+      const cutoff = new Date(nowMs - delayMinutes * 60_000);
+      const agentIdStr = String(agent._id);
+
+      const agentFilter: Record<string, unknown> = agent.isDefault
+        ? { $or: [{ assignedAgentId: agentIdStr }, { assignedAgentId: "" }, { assignedAgentId: { $exists: false } }] }
+        : { assignedAgentId: agentIdStr };
+
+      const candidates = await WhatsAppConversationModel.find({
+        ownerId: agent.ownerId,
+        mode: "ai",
+        status: "open",
+        inactivityFollowUpSentAt: null,
+        lastMessageTimestamp: { $lte: cutoff, $gte: metaWindowStart },
+        ...agentFilter,
+      })
+        .sort({ lastMessageTimestamp: 1 })
+        .limit(Math.max(1, limit - processed));
+
+      for (const conv of candidates) {
+        if (processed >= limit) break;
+        const latestMsg = await WhatsAppMessageModel.findOne({
+          ownerId: agent.ownerId,
+          conversationId: conv._id,
+        })
+          .sort({ createdAt: -1 })
+          .select("direction createdAt")
+          .lean();
+
+        // Only follow up if the AI sent the last message and the customer went quiet.
+        if (!latestMsg || latestMsg.direction !== "outbound") continue;
+        if (new Date(latestMsg.createdAt).getTime() > cutoff.getTime()) continue;
+
+        const claimed = await WhatsAppConversationModel.findOneAndUpdate(
+          { _id: conv._id, inactivityFollowUpSentAt: null, mode: "ai", status: "open" },
+          { $set: { inactivityFollowUpSentAt: new Date() } },
+          { new: true },
+        );
+        if (!claimed) continue;
+
+        try {
+          const waba = await getConnectedWhatsAppForOrg(
+            agent.ownerId,
+            claimed.recipientPhoneNumberId || agent.phoneNumberId || undefined,
+          );
+          if (!waba?.accessToken || !waba?.phoneNumberId) continue;
+
+          const customFollowUpGuidance = String(agent.inactivityFollowUp?.prompt || "").trim();
+          const followUpInstruction = [
+            "[SYSTEM FOLLOW-UP TASK]: The customer asked about our product/pricing/details earlier and stopped responding.",
+            "Send ONLY ONE polite, warm, engaging follow-up message in the customer's same language to encourage them to continue without sounding pushy.",
+            "IMPORTANT: If the customer already confirmed an order (ORDER_CONFIRMED) or only had a completed support/post-order query, reply with exact token SKIP_FOLLOWUP.",
+            customFollowUpGuidance ? `Additional guidance: ${customFollowUpGuidance}` : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+
+          const followUpText = (
+            await generateWhatsAppAiReply({
+              ownerId: agent.ownerId,
+              conversationId: String(claimed._id),
+              contactName: claimed.contactName || "Customer",
+              userMessage: followUpInstruction,
+              voiceAgentId: agent.voiceAgentId,
+              customAgentName: agent.name,
+              customAgentRole: agent.role,
+              systemPrompt: agent.systemPrompt,
+              knowledgeText: agent.knowledgeText,
+              language: agent.language,
+              tone: agent.tone,
+              allowCallback: agent.allowCallback,
+            })
+          ).trim();
+
+          if (!followUpText || followUpText.includes("SKIP_FOLLOWUP")) continue;
+
+          const sendResult = await sendWhatsAppMessage(
+            waba.phoneNumberId,
+            waba.accessToken,
+            claimed.contactPhone,
+            { type: "text", text: followUpText },
+          );
+          await WhatsAppMessageModel.create({
+            ownerId: agent.ownerId,
+            conversationId: claimed._id,
+            direction: "outbound",
+            senderPhone: agent.name || "Vozon AI Assistant",
+            recipientPhone: claimed.contactPhone,
+            type: "text",
+            content: followUpText,
+            status: "delivered",
+            metaMessageId: sendResult.messageId,
+          });
+          claimed.lastMessageText = followUpText;
+          claimed.lastMessageTimestamp = new Date();
+          await claimed.save();
+          processed += 1;
+        } catch (err) {
+          console.warn("[WhatsApp Inactivity Follow-up] Error:", err instanceof Error ? err.message : err);
+        }
+      }
+    }
+  } finally {
+    inactivityFollowUpWorkerRunning = false;
   }
   return { processed };
 }

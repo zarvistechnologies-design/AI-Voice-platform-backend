@@ -687,6 +687,18 @@ export async function createWhatsAppCustomAgent(request: AuthenticatedRequest, r
     voiceAgentId: String(body.voiceAgentId ?? "").trim(),
     autoReply: body.autoReply !== false,
     allowCallback: body.allowCallback !== false,
+    ...(body.replyDelayMs !== undefined
+      ? { replyDelayMs: Math.max(0, Math.min(30_000, Math.round(Number(body.replyDelayMs) || 0))) }
+      : {}),
+    ...(body.inactivityFollowUp && typeof body.inactivityFollowUp === "object"
+      ? {
+          inactivityFollowUp: {
+            enabled: Boolean((body.inactivityFollowUp as Record<string, unknown>).enabled),
+            delayMinutes: Math.max(5, Math.min(1440, Math.round(Number((body.inactivityFollowUp as Record<string, unknown>).delayMinutes) || 30))),
+            prompt: String((body.inactivityFollowUp as Record<string, unknown>).prompt ?? "").trim().slice(0, 1000),
+          },
+        }
+      : {}),
     triggerKeywords: sanitizeStringList(body.triggerKeywords, 25),
     handoffRules: sanitizeHandoffRules(body.handoffRules),
     transferKeywords:
@@ -734,6 +746,17 @@ export async function updateWhatsAppCustomAgent(request: AuthenticatedRequest, r
   if (body.voiceAgentId !== undefined) updates.voiceAgentId = String(body.voiceAgentId).trim();
   if (body.autoReply !== undefined) updates.autoReply = Boolean(body.autoReply);
   if (body.allowCallback !== undefined) updates.allowCallback = Boolean(body.allowCallback);
+  if (body.replyDelayMs !== undefined) {
+    updates.replyDelayMs = Math.max(0, Math.min(30_000, Math.round(Number(body.replyDelayMs) || 0)));
+  }
+  if (body.inactivityFollowUp && typeof body.inactivityFollowUp === "object") {
+    const fu = body.inactivityFollowUp as Record<string, unknown>;
+    updates.inactivityFollowUp = {
+      enabled: Boolean(fu.enabled),
+      delayMinutes: Math.max(5, Math.min(1440, Math.round(Number(fu.delayMinutes) || 30))),
+      prompt: String(fu.prompt ?? "").trim().slice(0, 1000),
+    };
+  }
   if (body.triggerKeywords !== undefined) updates.triggerKeywords = sanitizeStringList(body.triggerKeywords, 25);
   if (body.handoffRules !== undefined) updates.handoffRules = sanitizeHandoffRules(body.handoffRules, id);
   if (body.transferKeywords !== undefined) updates.transferKeywords = sanitizeStringList(body.transferKeywords, 25);

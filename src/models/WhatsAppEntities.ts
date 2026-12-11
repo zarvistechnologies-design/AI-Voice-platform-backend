@@ -163,6 +163,7 @@ const whatsAppConversationSchema = new Schema(
     activeFlowContext: { type: Schema.Types.Mixed, default: {} },
     flowResumeAt: { type: Date, default: null, index: true },
     flowWaitCancelOnReply: { type: Boolean, default: true },
+    inactivityFollowUpSentAt: { type: Date, default: null, index: true },
   },
   { timestamps: true },
 );
@@ -373,6 +374,12 @@ const whatsAppCustomAgentSchema = new Schema(
     voiceAgentId: { type: String, default: "" },
     autoReply: { type: Boolean, default: true },
     allowCallback: { type: Boolean, default: true },
+    replyDelayMs: { type: Number, default: 1200, min: 0, max: 30000 },
+    inactivityFollowUp: {
+      enabled: { type: Boolean, default: false },
+      delayMinutes: { type: Number, default: 30, min: 5, max: 1440 },
+      prompt: { type: String, default: "" },
+    },
     triggerKeywords: [{ type: String, trim: true }],
     handoffRules: [
       {
