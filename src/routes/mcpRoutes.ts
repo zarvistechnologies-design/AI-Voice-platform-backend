@@ -30,6 +30,7 @@ import { AutomationModel, AutomationVersionModel } from "../models/Automation.js
 import { WhatsAppContactGroupModel, WhatsAppTemplateModel } from "../models/WhatsAppEntities.js";
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
 import { draftSchema, findOwnedAutomation, graphSchema, validateAutomation } from "../services/automationDefinitionService.js";
+import { registerWhatsAppAndWorkflowMcpTools } from "../services/mcpPlatformToolService.js";
 
 const resourceUrl = getMcpServerUrl();
 const oauthMetadata = getMcpAuthorizationMetadata() as OAuthMetadata;
@@ -496,7 +497,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
   });
 
   server.registerTool("create_automation", {
-    description: "Create a workflow draft from a graph of trigger, action, decision, and end nodes. Drafts do not run until published.",
+    description: "Create a workflow draft (schemaVersion: 1). Typical post-call graph: trigger(event:'call_completed', callDirection:'all', agentId, consentConfirmed:'true') -> decision(decisionType:'agentic', agentGoal) -> [sourceHandle:'interested'] -> whatsapp(messageMode:'template', templateName, language, senderPhoneNumberId) -> end; plus end nodes for 'callback', 'not_interested', 'unknown'. Drafts do not run until published with publish_automation.",
     inputSchema: draftSchema.omit({ revision: true }),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   }, async (args) => {
@@ -551,6 +552,8 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
     } finally { await dbSession.endSession(); }
     return { content: [{ type: "text" as const, text: JSON.stringify({ id: automationId, status: "live", publishedVersion: flow.publishedVersion + 1 }) }] };
   });
+
+  registerWhatsAppAndWorkflowMcpTools(server, { organizationId, userId, canWrite: Boolean(canWrite), writeDenied });
 
   return server;
 });
