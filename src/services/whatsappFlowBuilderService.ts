@@ -37,7 +37,7 @@ export type WhatsAppFlowNodeDef = {
   mediaType?: "image" | "document";
   mediaUrl?: string;
   buttons?: string[];
-  messageMode?: "text" | "buttons" | "list" | "cta_url" | "template" | "catalog";
+  messageMode?: "text" | "buttons" | "list" | "cta_url" | "template" | "catalog" | "flow";
   headerText?: string;
   footerText?: string;
   listButtonText?: string;
@@ -48,6 +48,10 @@ export type WhatsAppFlowNodeDef = {
   dynamicOptionDescField?: string;
   ctaLabel?: string;
   ctaUrl?: string;
+  metaFlowId?: string;
+  metaFlowCta?: string;
+  metaFlowScreen?: string;
+  metaFlowAction?: "navigate" | "data_exchange";
   templateName?: string;
   templateLanguage?: string;
   templateVariables?: string;
@@ -421,6 +425,62 @@ export async function executeTwoWayApiNode(
   };
 }
 
+export function formatFlowIsoDateLabel(rawDate: string): string {
+  const trimmed = String(rawDate || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const parsed = new Date(`${trimmed}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) return trimmed;
+  return new Intl.DateTimeFormat("en-IN", {
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(parsed);
+}
+
+export function extractWhatsAppFlowFormReply(rawPayload: string): {
+  displayText: string;
+  rawDate: string;
+  fields: Record<string, string>;
+} {
+  const raw = String(rawPayload || "").trim();
+  if (!raw) return { displayText: "", rawDate: "", fields: {} };
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { displayText: formatFlowIsoDateLabel(raw), rawDate: /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : "", fields: {} };
+    }
+    const fields: Record<string, string> = {};
+    let rawDate = "";
+    const summaryParts: string[] = [];
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k === "flow_token") continue;
+      if (v === null || v === undefined) continue;
+      const strVal = typeof v === "string" || typeof v === "number" || typeof v === "boolean"
+        ? String(v).trim()
+        : JSON.stringify(v);
+      if (!strVal) continue;
+      fields[k] = strVal;
+      if (!rawDate && /^\d{4}-\d{2}-\d{2}$/.test(strVal)) {
+        rawDate = strVal;
+      }
+      summaryParts.push(/^\d{4}-\d{2}-\d{2}$/.test(strVal) ? formatFlowIsoDateLabel(strVal) : strVal);
+    }
+    return {
+      displayText: summaryParts.join(", ") || raw,
+      rawDate,
+      fields,
+    };
+  } catch {
+    return {
+      displayText: formatFlowIsoDateLabel(raw),
+      rawDate: /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : "",
+      fields: {},
+    };
+  }
+}
+
 export function buildWhatsAppSendOptionsForMessage(params: {
   bodyText: string;
   primaryMessageNode?: WhatsAppFlowNodeDef;
@@ -550,6 +610,41 @@ export function buildWhatsAppSendOptionsForMessage(params: {
         },
         listButtonText: buttonLabel,
         listSections: cleanSections,
+      };
+    }
+  }
+
+  if (mode === "flow" && node?.metaFlowId) {
+    const flowId = applyWhatsAppFlowVariables(node.metaFlowId, params.flowCtx, params.contactName, params.contactPhone, params.inboundText).trim();
+    if (flowId) {
+      const ctaLabel = String(node.metaFlowCta || "Select Date").trim().slice(0, 20) || "Select Date";
+      const flowAction = node.metaFlowAction === "data_exchange" ? "data_exchange" : "navigate";
+      const screenId = String(node.metaFlowScreen || "").trim();
+      const tokenPhone = params.contactPhone.replace(/\D/g, "") || "contact";
+      return {
+        sendOptions: {
+          type: "interactive",
+          interactive: {
+            type: "flow",
+            ...(headerText ? { header: { type: "text", text: headerText } } : {}),
+            body: { text: params.bodyText.slice(0, 1024) },
+            ...(footerText ? { footer: { text: footerText } } : {}),
+            action: {
+              name: "flow",
+              parameters: {
+                flow_message_version: "3",
+                flow_token: `vzn_${node.id || "flow"}_${tokenPhone}`,
+                flow_id: flowId,
+                flow_cta: ctaLabel,
+                flow_action: flowAction,
+                ...(flowAction === "navigate" && screenId
+                  ? { flow_action_payload: { screen: screenId } }
+                  : {}),
+              },
+            },
+          },
+        },
+        ctaButton: { label: ctaLabel, url: `meta-flow://${flowId}` },
       };
     }
   }
@@ -1385,7 +1480,8 @@ export function nextFlowNodeAfter(
 export function isFlowChoiceMessage(node: WhatsAppFlowNodeDef | undefined, buttonCount = 0): boolean {
   if (node?.type !== "message") return false;
   return (node.messageMode === "list" &&
-    (node.listSections || []).some((section) => section.rows?.length > 0)) ||
+    ((node.listSections || []).some((section) => section.rows?.length > 0) || Boolean(node.dynamicOptionsVar?.trim()))) ||
+    (node.messageMode === "flow" && Boolean(node.metaFlowId?.trim())) ||
     buttonCount > 0 ||
     (node.buttons || []).length > 0;
 }
@@ -1444,18 +1540,28 @@ export async function simulateWhatsAppFlowStep(
 
   if (input.awaitingNodeId && currentNode) {
     if (currentNode.type === "message") {
-      flowCtx[`choice_${currentNode.id}`] = content;
-      flowCtx.selectedOption = content;
+      const formReply = currentNode.messageMode === "flow"
+        ? extractWhatsAppFlowFormReply(content)
+        : null;
+      const choiceValue = formReply?.displayText || content;
+      flowCtx[`choice_${currentNode.id}`] = choiceValue;
+      const captureField = String(currentNode.captureField || "").trim().replace(/[^A-Za-z0-9_]/g, "");
+      if (captureField) flowCtx[captureField] = choiceValue;
+      if (formReply) {
+        Object.assign(flowCtx, formReply.fields);
+        if (formReply.rawDate) flowCtx.appointmentDateIso = formReply.rawDate;
+      }
+      flowCtx.selectedOption = choiceValue;
       traceSteps.push({
         nodeId: currentNode.id,
         nodeType: "message",
         title: currentNode.title,
-        outcome: `Selected option: "${content}"`,
+        outcome: `Selected option: "${choiceValue}"`,
       });
-      currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id, content);
+      currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id, choiceValue);
       if (currentNode?.type === "condition" && !isNonWaitingConditionNode(currentNode)) {
-        flowCtx[`choice_${currentNode.id}`] = content;
-        currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id, content);
+        flowCtx[`choice_${currentNode.id}`] = choiceValue;
+        currentNode = nextFlowNodeAfter(nodes, edges, currentNode.id, choiceValue);
       }
     } else if (currentNode.type === "form") {
       const check = validateFormInput(currentNode, content);
@@ -1585,6 +1691,8 @@ export async function simulateWhatsAppFlowStep(
         outcome:
           currentNode.messageMode === "list"
             ? `Queued Interactive List (${currentNode.listSections?.reduce((s, sec) => s + (sec.rows?.length || 0), 0) || 0} rows)`
+            : currentNode.messageMode === "flow"
+              ? `Queued Meta WhatsApp Flow (${currentNode.metaFlowCta || "Open Calendar"})`
             : currentNode.messageMode === "cta_url"
               ? `Queued CTA URL button (${currentNode.ctaLabel || "Open"})`
               : currentNode.messageMode === "template"

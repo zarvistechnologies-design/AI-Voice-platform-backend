@@ -182,6 +182,10 @@ export type WhatsAppSendMessageOptions = {
             flow_id: string;
             flow_cta: string;
             flow_action?: "navigate" | "data_exchange";
+            flow_action_payload?: {
+              screen?: string;
+              data?: Record<string, unknown>;
+            };
           };
         };
       };

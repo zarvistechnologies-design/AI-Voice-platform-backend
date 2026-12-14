@@ -11,6 +11,7 @@ import {
   computeDelayMs,
   executeTwoWayApiNode,
   extractFlowButtonOptions,
+  extractWhatsAppFlowFormReply,
   findChoiceBeforeForm,
   isFlowChoiceMessage,
   isNonWaitingConditionNode,
@@ -278,7 +279,10 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
             if (exists) continue;
           }
 
-          const content = extractMessageContent(msg);
+          const nfmRawJson = msg.type === "interactive" ? String(msg.interactive?.nfm_reply?.response_json || "").trim() : "";
+          const nfmReplyParsed = nfmRawJson ? extractWhatsAppFlowFormReply(nfmRawJson) : null;
+          const rawExtractedContent = extractMessageContent(msg);
+          const content = nfmReplyParsed?.displayText || rawExtractedContent;
           if (!content) continue;
           const { mediaId, mediaMimeType } = extractWhatsAppMediaInfo(msg);
           const optedOut = /^(stop|unsubscribe|cancel|end|quit)$/i.test(content.trim());
@@ -362,15 +366,24 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
           });
           if (!inserted) continue;
 
-          const recentConversationMessages = await WhatsAppMessageModel.find({
-            ownerId,
-            conversationId: conversation._id,
-            direction: { $in: ["inbound", "outbound"] },
-          })
-            .sort({ createdAt: -1 })
-            .limit(12)
-            .select("direction content")
-            .lean();
+          const [recentConversationMessages, recentCampaignMsg, sharedAgentConfigDoc] = await Promise.all([
+            WhatsAppMessageModel.find({
+              ownerId,
+              conversationId: conversation._id,
+              direction: { $in: ["inbound", "outbound"] },
+            })
+              .sort({ createdAt: -1 })
+              .limit(12)
+              .select("direction content")
+              .lean(),
+            WhatsAppMessageModel.findOne({
+              conversationId: conversation._id,
+              direction: "outbound",
+              campaignId: { $ne: null },
+              createdAt: { $gte: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000) },
+            }).sort({ createdAt: -1 }),
+            WhatsAppAgentConfigModel.findOne({ ownerId }).lean(),
+          ]);
           const whatsappConversation = recentConversationMessages
             .reverse()
             .map((message) => {
@@ -408,24 +421,18 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
           }
 
           // Increment replied count on the exact campaign this customer is replying to
-          const recentCampaignMsg = await WhatsAppMessageModel.findOne({
-            conversationId: conversation._id,
-            direction: "outbound",
-            campaignId: { $ne: null },
-            createdAt: { $gte: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000) },
-          }).sort({ createdAt: -1 });
           if (recentCampaignMsg?.campaignId) {
-            await WhatsAppCampaignModel.updateOne(
+            void WhatsAppCampaignModel.updateOne(
               { _id: recentCampaignMsg.campaignId },
               { $inc: { "stats.replied": 1 } },
-            );
+            ).catch(() => undefined);
           }
 
           // ----------------------------------------------------
           // 3a. Authorized Admin-Only Bulk Dispatch via WhatsApp
           // ----------------------------------------------------
           try {
-            const adminConfig = await WhatsAppAgentConfigModel.findOne({ ownerId }).lean();
+            const adminConfig = sharedAgentConfigDoc;
             const allowlistedAdmins = Array.isArray(adminConfig?.adminDispatchPhones)
               ? adminConfig.adminDispatchPhones.map((p) => cleanPhoneNumber(String(p || ""))).filter(Boolean)
               : [];
@@ -723,9 +730,14 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
             : undefined;
           if ((conversation.mode === "ai" || humanModeKeywordFlow) && accessToken && phoneNumberId) {
             try {
-              const [agentConfig, liveCustomAgents] = await Promise.all([
-                WhatsAppAgentConfigModel.findOne({ ownerId }),
+              const agentConfig = sharedAgentConfigDoc;
+              const [liveCustomAgents, activeFlows] = await Promise.all([
                 WhatsAppCustomAgentModel.find({ ownerId, status: "live" }).sort({ isDefault: -1, updatedAt: -1 }),
+                WhatsAppFlowModel.find({
+                  ownerId,
+                  status: "active",
+                  $or: [{ phoneNumberId: "" }, { phoneNumberId: phoneNumberId }, { phoneNumberId: { $exists: false } }],
+                }),
               ]);
 
               const lowerContent = content.toLowerCase();
@@ -782,11 +794,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
               const aiAutoReplyEnabled = masterEnabled && effectiveAutoReply && Boolean(activeCustomAgent || agentConfig);
               const hasPreviewFlow = Boolean(conversation.activeFlowId &&
                 (conversation.activeFlowContext as Record<string, string> | undefined)?._previewFlow === "true");
-              const hasActiveVisualFlow = !aiAutoReplyEnabled && (hasPreviewFlow || Boolean(await WhatsAppFlowModel.exists({
-                ownerId,
-                status: "active",
-                $or: [{ phoneNumberId: "" }, { phoneNumberId }, { phoneNumberId: { $exists: false } }],
-              })));
+              const hasActiveVisualFlow = !aiAutoReplyEnabled && (hasPreviewFlow || activeFlows.length > 0);
 
               if (aiAutoReplyEnabled || hasActiveVisualFlow) {
                 // 4a. Check for Human Handover Transfer Keywords
@@ -877,11 +885,6 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                 const referralCtwaClid = String(msg.referral?.ctwa_clid || "").trim();
                 const hasCtwaReferral = Boolean(msg.referral && (referralCtwaClid || referralAdId || msg.referral.source_type === "ad"));
 
-                const activeFlows = await WhatsAppFlowModel.find({
-                  ownerId,
-                  status: "active",
-                  $or: [{ phoneNumberId: "" }, { phoneNumberId: phoneNumberId }, { phoneNumberId: { $exists: false } }],
-                });
                 const previewFlow = conversation.activeFlowId &&
                   (conversation.activeFlowContext as Record<string, string> | undefined)?._previewFlow === "true"
                   ? await WhatsAppFlowModel.findOne({
@@ -919,11 +922,6 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                   });
 
                 if (matchedFlow) {
-                  if (!resumedFlow) {
-                    matchedFlow.executionCount = (matchedFlow.executionCount || 0) + 1;
-                    await matchedFlow.save();
-                  }
-
                   const nodes = (Array.isArray(matchedFlow.nodes) ? matchedFlow.nodes : []) as WhatsAppFlowNodeData[];
                   const edges = (Array.isArray(matchedFlow.edges) ? matchedFlow.edges : []) as WhatsAppFlowEdgeData[];
                   const touchedNodeIds = new Set<string>();
@@ -971,19 +969,26 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                   )) {
                     if (currentNode.type === "message") {
                       touchedNodeIds.add(currentNode.id);
-                      flowCtx[`choice_${currentNode.id}`] = content;
+                      const replyValue = nfmReplyParsed?.displayText || content;
+                      flowCtx[`choice_${currentNode.id}`] = replyValue;
                       if (interactiveReplyId) {
                         flowCtx[`choice_${currentNode.id}_id`] = interactiveReplyId;
                       }
-                      flowCtx.selectedOption = content;
-                      currentNode = nextNodeAfter(currentNode.id, content);
+                      const msgCaptureField = String(currentNode.captureField || "").trim().replace(/[^A-Za-z0-9_]/g, "");
+                      if (msgCaptureField) flowCtx[msgCaptureField] = replyValue;
+                      if (nfmReplyParsed) {
+                        Object.assign(flowCtx, nfmReplyParsed.fields);
+                        if (nfmReplyParsed.rawDate) flowCtx.appointmentDateIso = nfmReplyParsed.rawDate;
+                      }
+                      flowCtx.selectedOption = replyValue;
+                      currentNode = nextNodeAfter(currentNode.id, replyValue);
                       if (currentNode?.type === "condition" && !isNonWaitingConditionNode(currentNode)) {
                         touchedNodeIds.add(currentNode.id);
-                        flowCtx[`choice_${currentNode.id}`] = content;
+                        flowCtx[`choice_${currentNode.id}`] = replyValue;
                         if (interactiveReplyId) {
                           flowCtx[`choice_${currentNode.id}_id`] = interactiveReplyId;
                         }
-                        currentNode = nextNodeAfter(currentNode.id, content);
+                        currentNode = nextNodeAfter(currentNode.id, replyValue);
                       }
                     } else if (currentNode.type === "delay") {
                       touchedNodeIds.add(currentNode.id);
@@ -1268,8 +1273,11 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                   else if (humanModeKeywordFlow) conversation.mode = "ai";
                   await conversation.save();
 
-                  if (touchedNodeIds.size > 0) {
+                  if (touchedNodeIds.size > 0 || !resumedFlow) {
                     const incStats: Record<string, number> = {};
+                    if (!resumedFlow) {
+                      incStats.executionCount = 1;
+                    }
                     for (const nid of touchedNodeIds) {
                       incStats[`nodeStats.${nid}.entered`] = 1;
                       if (nid !== awaitingNextReplyNodeId) incStats[`nodeStats.${nid}.completed`] = 1;
