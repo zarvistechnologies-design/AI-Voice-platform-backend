@@ -8,6 +8,7 @@ import { cleanPhoneNumber, sendWhatsAppMessage } from "./whatsappService.js";
 import { fetchEcommerceCatalog, lookupEcommerceOrder } from "./ecommerceIntegrationService.js";
 import {
   buildWhatsAppSendOptionsForMessage,
+  computeAppointmentReminderTime,
   computeDelayMs,
   executeTwoWayApiNode,
   extractFlowButtonOptions,
@@ -16,6 +17,7 @@ import {
   isFlowChoiceMessage,
   isNonWaitingConditionNode,
   nextFlowNodeAfter,
+  resolveAppointmentReminderContext,
   substituteFlowPlaceholders,
   validateFormInput,
   type WhatsAppFlowEdgeData,
@@ -54,6 +56,7 @@ import {
 } from "./workflowIntegrationsService.js";
 import {
   WhatsAppAdminDispatchBatchModel,
+  WhatsAppAppointmentReminderModel,
   WhatsAppContactModel,
   WhatsAppConversationModel,
   WhatsAppCustomAgentModel,
@@ -1192,6 +1195,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                         contactName: profileName || conversation.contactName || "Customer",
                         inboundText: content,
                         conversationId: String(conversation._id),
+                        phoneNumberId: conversation.recipientPhoneNumberId || phoneNumberId,
                         voiceAgentId: activeCustomAgent?.voiceAgentId || agentConfig?.voiceAgentId,
                       });
                       if (actionResult.switchToHuman) switchToHuman = true;
@@ -1504,9 +1508,10 @@ async function executeFlowActionStep(params: {
   contactName: string;
   inboundText: string;
   conversationId: string;
+  phoneNumberId?: string;
   voiceAgentId?: string;
 }): Promise<{ switchToHuman: boolean }> {
-  const { ownerId, flowId, flowName, currentNode, hasNextNode, flowCtx, replySegments, contactPhone, contactName, inboundText, conversationId, voiceAgentId } = params;
+  const { ownerId, flowId, flowName, currentNode, hasNextNode, flowCtx, replySegments, contactPhone, contactName, inboundText, conversationId, phoneNumberId, voiceAgentId } = params;
   const nodeText = `${currentNode.title || ""} ${currentNode.description || ""}`;
   const lowerNodeText = nodeText.toLowerCase();
   const actionKind = currentNode.actionKind || "";
@@ -1592,6 +1597,60 @@ async function executeFlowActionStep(params: {
       tag: flowCtx.orderNumber || flowName,
       summary: `Verified COD order via WhatsApp Flow (${flowName})`,
     }).catch(() => undefined);
+  }
+  if (actionKind === "appointment_reminder") {
+    try {
+      const ctxFields = resolveAppointmentReminderContext(flowCtx, currentNode);
+      const timing = computeAppointmentReminderTime({
+        dateIso: ctxFields.dateIso,
+        dateText: ctxFields.dateText,
+        slotText: ctxFields.slotText,
+        hoursBefore: currentNode.reminderHoursBefore ?? 4,
+        tzOffsetMinutes: currentNode.reminderTimezoneOffsetMinutes ?? 330,
+      });
+      if (timing?.shouldSchedule) {
+        const resolvedName = substituteFlowPlaceholders(
+          String(flowCtx.patient_name || flowCtx.name || contactName || "Customer"),
+          flowCtx,
+          { contactName, contactPhone, inboundMessage: inboundText },
+        ).trim();
+        const templateVars = String(currentNode.templateVariables || "")
+          .split(",")
+          .map((v) => v.trim())
+          .filter(Boolean)
+          .map((v) =>
+            substituteFlowPlaceholders(v, flowCtx, {
+              contactName: resolvedName || contactName,
+              contactPhone,
+              inboundMessage: inboundText,
+            }).trim(),
+          );
+        const fallbackText = substituteFlowPlaceholders(
+          String(currentNode.description || "Reminder: Your appointment is at {{slot}}. Please arrive on time."),
+          { ...flowCtx, slot: ctxFields.slotText },
+          { contactName: resolvedName || contactName, contactPhone, inboundMessage: inboundText },
+        ).trim();
+
+        await WhatsAppAppointmentReminderModel.create({
+          ownerId,
+          conversationId,
+          flowId,
+          phoneNumberId: phoneNumberId || "",
+          contactPhone,
+          contactName: resolvedName || contactName || "Customer",
+          appointmentAt: timing.appointmentAt,
+          remindAt: timing.remindAt,
+          slotLabel: ctxFields.slotText,
+          templateName: String(currentNode.templateName || "").trim(),
+          templateLanguage: String(currentNode.templateLanguage || "en_US").trim() || "en_US",
+          templateVariables: templateVars,
+          fallbackText,
+          status: "pending",
+        });
+      }
+    } catch (remErr) {
+      console.warn("[WhatsApp Flow] Appointment reminder schedule failed:", remErr instanceof Error ? remErr.message : remErr);
+    }
   }
   if (actionKind === "tag_contact" && currentNode.tagValue) {
     flowCtx.contactTag = currentNode.tagValue;
@@ -2293,8 +2352,116 @@ export async function processDueWhatsAppFlowDelays(limit = 50): Promise<{ proces
         console.warn("[WhatsApp Flow Delay] Resume error:", err instanceof Error ? err.message : err);
       }
     }
+    const remRes = await processDueWhatsAppAppointmentReminders(limit).catch(() => ({ processed: 0 }));
+    processed += remRes.processed;
   } finally {
     flowDelayWorkerRunning = false;
+  }
+  return { processed };
+}
+
+let appointmentReminderWorkerRunning = false;
+
+export async function processDueWhatsAppAppointmentReminders(limit = 50): Promise<{ processed: number }> {
+  if (appointmentReminderWorkerRunning) return { processed: 0 };
+  appointmentReminderWorkerRunning = true;
+  let processed = 0;
+  try {
+    const now = new Date();
+    for (let i = 0; i < limit; i += 1) {
+      const reminder = await WhatsAppAppointmentReminderModel.findOneAndUpdate(
+        { status: "pending", remindAt: { $lte: now } },
+        { $set: { status: "sending" } },
+        { new: true },
+      );
+      if (!reminder) break;
+
+      try {
+        const waba = await getConnectedWhatsAppForOrg(
+          reminder.ownerId,
+          reminder.phoneNumberId || undefined,
+        );
+        if (!waba?.accessToken || !waba?.phoneNumberId) {
+          await WhatsAppAppointmentReminderModel.updateOne(
+            { _id: reminder._id },
+            { $set: { status: "failed", errorMessage: "WhatsApp connection unavailable." } },
+          );
+          continue;
+        }
+
+        const tplName = String(reminder.templateName || "").trim();
+        const tplVars = Array.isArray(reminder.templateVariables)
+          ? reminder.templateVariables.map((v) => String(v || "").trim()).filter(Boolean)
+          : [];
+        const sendOptions: Parameters<typeof sendWhatsAppMessage>[3] = tplName
+          ? {
+              type: "template",
+              template: {
+                name: tplName,
+                language: { code: String(reminder.templateLanguage || "en_US").trim() || "en_US" },
+                ...(tplVars.length > 0
+                  ? {
+                      components: [
+                        {
+                          type: "body",
+                          parameters: tplVars.map((text) => ({ type: "text", text })),
+                        },
+                      ],
+                    }
+                  : {}),
+              },
+            }
+          : {
+              type: "text",
+              text:
+                String(reminder.fallbackText || "").trim() ||
+                `Reminder: Your appointment is scheduled at ${reminder.slotLabel || "your booked time"}. Please be on time.`,
+            };
+
+        const sendRes = await sendWhatsAppMessage(
+          waba.phoneNumberId,
+          waba.accessToken,
+          reminder.contactPhone,
+          sendOptions,
+        );
+
+        const logContent =
+          String(reminder.fallbackText || "").trim() ||
+          `Appointment reminder (${tplName || "text"}): ${reminder.slotLabel || ""}`.trim();
+
+        await WhatsAppMessageModel.create({
+          ownerId: reminder.ownerId,
+          conversationId: reminder.conversationId,
+          direction: "outbound",
+          senderPhone: "Vozon Appointment Reminder",
+          recipientPhone: reminder.contactPhone,
+          type: tplName ? "template" : "text",
+          content: logContent,
+          status: "delivered",
+          metaMessageId: sendRes.messageId,
+        });
+
+        if (reminder.conversationId) {
+          await WhatsAppConversationModel.updateOne(
+            { _id: reminder.conversationId },
+            { $set: { lastMessageText: logContent, lastMessageTimestamp: new Date() } },
+          );
+        }
+
+        await WhatsAppAppointmentReminderModel.updateOne(
+          { _id: reminder._id },
+          { $set: { status: "sent", sentAt: new Date(), errorMessage: "" } },
+        );
+        processed += 1;
+      } catch (err) {
+        await WhatsAppAppointmentReminderModel.updateOne(
+          { _id: reminder._id },
+          { $set: { status: "failed", errorMessage: err instanceof Error ? err.message : String(err) } },
+        ).catch(() => undefined);
+      }
+    }
+  } finally {
+    appointmentReminderWorkerRunning = false;
   }
   return { processed };
 }

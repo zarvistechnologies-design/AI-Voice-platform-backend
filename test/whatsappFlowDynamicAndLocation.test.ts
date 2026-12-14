@@ -3,9 +3,11 @@ import test from "node:test";
 import { extractWhatsAppLocation } from "../src/services/whatsappCoexistenceService.js";
 import {
   buildWhatsAppSendOptionsForMessage,
+  computeAppointmentReminderTime,
   extractJsonPathValue,
   extractWhatsAppFlowFormReply,
   isFlowChoiceMessage,
+  resolveAppointmentReminderContext,
   simulateWhatsAppFlowStep,
   validateFormInput,
 } from "../src/services/whatsappFlowBuilderService.js";
@@ -142,4 +144,54 @@ test("Meta WhatsApp Flow CalendarPicker node builds interactive flow message and
   });
   assert.equal(s3.completed, true);
   assert.equal(s3.replyText, "Booked Sun, 20 Dec, 2026 at 12:00 PM - 1:00 PM");
+});
+
+test("computeAppointmentReminderTime and resolveAppointmentReminderContext calculate 4h prior in IST across formats", () => {
+  const nowMs = Date.parse("2026-12-14T11:30:00Z"); // 5:00 PM IST on Dec 14
+  const isoRes = computeAppointmentReminderTime({
+    dateIso: "2026-12-20",
+    slotText: "1:00 PM - 2:00 PM",
+    hoursBefore: 4,
+    nowMs,
+  });
+  assert.ok(isoRes);
+  assert.equal(isoRes.appointmentAt.toISOString(), "2026-12-20T07:30:00.000Z"); // 1:00 PM IST
+  assert.equal(isoRes.remindAt.toISOString(), "2026-12-20T03:30:00.000Z"); // 9:00 AM IST (4h before)
+  assert.equal(isoRes.shouldSchedule, true);
+
+  const humanRes = computeAppointmentReminderTime({
+    dateText: "Wed, 16 Dec, 2026",
+    slotText: "10:00 AM - 11:00 AM",
+    hoursBefore: 4,
+    nowMs,
+  });
+  assert.ok(humanRes);
+  assert.equal(humanRes.remindAt.toISOString(), "2026-12-16T00:30:00.000Z"); // 6:00 AM IST
+
+  const slashRes = computeAppointmentReminderTime({
+    dateText: "18/12/2026",
+    slotText: "16:30",
+    hoursBefore: 2,
+    nowMs,
+  });
+  assert.ok(slashRes);
+  assert.equal(slashRes.remindAt.toISOString(), "2026-12-18T09:00:00.000Z"); // 2:30 PM IST
+
+  // Booking within <4 hours of slot should not double-fire
+  const tooSoon = computeAppointmentReminderTime({
+    dateIso: "2026-12-14",
+    slotText: "7:00 PM - 8:00 PM",
+    hoursBefore: 4,
+    nowMs, // 5:00 PM IST -> 2h before slot, 4h before already passed
+  });
+  assert.ok(tooSoon);
+  assert.equal(tooSoon.shouldSchedule, false);
+
+  const autoCtx = resolveAppointmentReminderContext({
+    choice_9: "Sun, 20 Dec, 2026",
+    appointmentDateIso: "2026-12-20",
+    choice_10: "1:00 PM - 2:00 PM",
+  });
+  assert.equal(autoCtx.dateIso, "2026-12-20");
+  assert.equal(autoCtx.slotText, "1:00 PM - 2:00 PM");
 });

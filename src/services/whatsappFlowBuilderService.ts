@@ -91,7 +91,12 @@ export type WhatsAppFlowNodeDef = {
   | "handover"
   | "tag_contact"
   | "webhook"
-  | "api_request";
+  | "api_request"
+  | "appointment_reminder";
+  reminderHoursBefore?: number;
+  reminderDateField?: string;
+  reminderSlotField?: string;
+  reminderTimezoneOffsetMinutes?: number;
   ecommerceProvider?: "auto" | "shopify" | "woocommerce" | "custom_ecommerce";
   ecommerceQuery?: string;
   ecommerceLimit?: number;
@@ -479,6 +484,104 @@ export function extractWhatsAppFlowFormReply(rawPayload: string): {
       fields: {},
     };
   }
+}
+
+export function computeAppointmentReminderTime(params: {
+  dateIso?: string;
+  dateText?: string;
+  slotText?: string;
+  hoursBefore?: number;
+  nowMs?: number;
+  tzOffsetMinutes?: number;
+}): { appointmentAt: Date; remindAt: Date; shouldSchedule: boolean } | null {
+  const nowMs = params.nowMs ?? Date.now();
+  const tzOffsetMs = (params.tzOffsetMinutes ?? 330) * 60_000;
+  const hoursBefore = Math.max(0.25, Math.min(72, Number(params.hoursBefore ?? 4)));
+
+  let year = 0;
+  let month = 0;
+  let day = 0;
+
+  const iso = String(params.dateIso || "").trim();
+  const isoMatch = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoMatch) {
+    year = Number(isoMatch[1]);
+    month = Number(isoMatch[2]);
+    day = Number(isoMatch[3]);
+  } else {
+    const dtText = String(params.dateText || "").trim();
+    const dmyTextMatch = dtText.match(/(\d{1,2})\s+([A-Za-z]{3,9}),?\s+(\d{4})/);
+    const slashMatch = dtText.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+    const monthNames = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    if (dmyTextMatch) {
+      day = Number(dmyTextMatch[1]);
+      const monIdx = monthNames.indexOf(dmyTextMatch[2].slice(0, 3).toLowerCase());
+      if (monIdx >= 0) month = monIdx + 1;
+      year = Number(dmyTextMatch[3]);
+    } else if (slashMatch) {
+      day = Number(slashMatch[1]);
+      month = Number(slashMatch[2]);
+      year = Number(slashMatch[3]);
+    }
+  }
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const slot = String(params.slotText || "").trim();
+  const timeMatch = slot.match(/(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?/i);
+  if (!timeMatch) return null;
+
+  let hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2] || "0");
+  const meridiem = (timeMatch[3] || "").toUpperCase();
+  if (meridiem === "PM" && hour < 12) hour += 12;
+  if (meridiem === "AM" && hour === 12) hour = 0;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+
+  const appointmentUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0) - tzOffsetMs;
+  const remindUtcMs = appointmentUtcMs - hoursBefore * 3_600_000;
+  return {
+    appointmentAt: new Date(appointmentUtcMs),
+    remindAt: new Date(remindUtcMs),
+    shouldSchedule: remindUtcMs > nowMs + 60_000,
+  };
+}
+
+export function resolveAppointmentReminderContext(
+  flowCtx: Record<string, string>,
+  node?: Pick<WhatsAppFlowNodeDef, "reminderDateField" | "reminderSlotField">,
+): { dateIso: string; dateText: string; slotText: string } {
+  const dateField = String(node?.reminderDateField || "").trim();
+  const slotField = String(node?.reminderSlotField || "").trim();
+
+  const dateIso =
+    (dateField && /^\d{4}-\d{2}-\d{2}$/.test(flowCtx[dateField] || "") ? flowCtx[dateField] : "") ||
+    flowCtx.appointmentDateIso ||
+    Object.values(flowCtx).find((v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || "").trim())) ||
+    "";
+
+  const dateText =
+    (dateField ? flowCtx[dateField] : "") ||
+    flowCtx.preferred_date ||
+    flowCtx.visitDate ||
+    flowCtx.appointment_date ||
+    flowCtx.date ||
+    Object.values(flowCtx).find((v) => /(\d{1,2}\s+[A-Za-z]{3,9},?\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{4})/.test(String(v || ""))) ||
+    "";
+
+  const slotText =
+    (slotField ? flowCtx[slotField] : "") ||
+    flowCtx.preferred_slot ||
+    flowCtx.time_slot ||
+    flowCtx.slot ||
+    flowCtx.time ||
+    Object.values(flowCtx).find((v) => /\d{1,2}(?::\d{2})?\s*(?:AM|PM)/i.test(String(v || ""))) ||
+    "";
+
+  return {
+    dateIso: String(dateIso || "").trim(),
+    dateText: String(dateText || "").trim(),
+    slotText: String(slotText || "").trim(),
+  };
 }
 
 export function buildWhatsAppSendOptionsForMessage(params: {
@@ -1948,6 +2051,14 @@ export async function simulateWhatsAppFlowStep(
             usedSampleData: true,
           });
         }
+      } else if (actionKind === "appointment_reminder") {
+        const hours = Number(currentNode.reminderHoursBefore ?? 4);
+        traceSteps.push({
+          nodeId: currentNode.id,
+          nodeType: "action",
+          title: currentNode.title,
+          outcome: `Scheduled WhatsApp reminder ${hours}h before appointment (${currentNode.templateName || "text"})`,
+        });
       } else if (actionKind === "ecommerce_cart_recovery") {
         flowCtx.storeName = flowCtx.storeName || "Your Store";
         flowCtx.itemsSummary = flowCtx.itemsSummary || "2 items in bag";

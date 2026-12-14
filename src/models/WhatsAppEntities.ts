@@ -457,3 +457,38 @@ export const WhatsAppSupportCaseModel = model<WhatsAppSupportCase>(
   whatsAppSupportCaseSchema,
 );
 
+// --- 12. WhatsApp Pre-Appointment Reminder ---
+const whatsAppAppointmentReminderSchema = new Schema(
+  {
+    ownerId: { type: String, required: true, index: true },
+    conversationId: { type: Schema.Types.ObjectId, ref: "WhatsAppConversation", index: true },
+    flowId: { type: String, default: "" },
+    phoneNumberId: { type: String, default: "" },
+    contactPhone: { type: String, required: true, trim: true, index: true },
+    contactName: { type: String, default: "Customer", trim: true },
+    appointmentAt: { type: Date, required: true },
+    remindAt: { type: Date, required: true, index: true },
+    slotLabel: { type: String, default: "" },
+    templateName: { type: String, default: "" },
+    templateLanguage: { type: String, default: "en_US" },
+    templateVariables: [{ type: String }],
+    fallbackText: { type: String, default: "" },
+    status: {
+      type: String,
+      enum: ["pending", "sending", "sent", "failed", "cancelled"],
+      default: "pending",
+      index: true,
+    },
+    errorMessage: { type: String, default: "" },
+    sentAt: { type: Date, default: null },
+  },
+  { timestamps: true },
+);
+whatsAppAppointmentReminderSchema.index({ status: 1, remindAt: 1 });
+
+export type WhatsAppAppointmentReminder = InferSchemaType<typeof whatsAppAppointmentReminderSchema>;
+export const WhatsAppAppointmentReminderModel = model<WhatsAppAppointmentReminder>(
+  "WhatsAppAppointmentReminder",
+  whatsAppAppointmentReminderSchema,
+);
+
