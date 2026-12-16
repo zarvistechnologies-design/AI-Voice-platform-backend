@@ -5,6 +5,7 @@ import { NativeAppointmentModel } from "../models/NativeAppointment.js";
 import { VoiceAgentModel } from "../models/VoiceAgent.js";
 import { HttpError } from "../utils/httpError.js";
 import type { AgentWebhookTool, AgentToolRunResult } from "./agentToolService.js";
+import { scheduleBookingFollowUp } from "./followUpSchedulerService.js";
 
 export const nativeAvailabilityUrl = "https://native.vozon.app/appointments/availability";
 export const nativeBookingUrl = "https://native.vozon.app/appointments/book";
@@ -171,6 +172,23 @@ async function bookAppointment(args: Record<string, unknown>, context: Record<st
       appointmentType: text(args.appointmentType, 160) || "Consultation", notes: text(args.notes, 1000),
       timezone: config.timezone, startAt: decoded.start,
       endAt, bookingReference, status: "booked",
+    });
+    await scheduleBookingFollowUp({
+      ownerId,
+      agentId,
+      sourceType: "native_appointment",
+      sourceId: String(appointment._id),
+      customerName: patientName,
+      customerPhone: patientPhone,
+      serviceLabel: appointment.appointmentType,
+      providerName: provider,
+      bookingReference,
+      bookingAt: appointment.startAt,
+      timezone: config.timezone,
+      bookingTimeText: `${local.hour}:${local.minute}`,
+      sourceCallId: text(context.call_id, 160),
+    }).catch((err) => {
+      console.warn("Could not schedule appointment follow-up:", err instanceof Error ? err.message : err);
     });
     return {
       success: true,

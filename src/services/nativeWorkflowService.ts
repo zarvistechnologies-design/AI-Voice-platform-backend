@@ -7,6 +7,12 @@ import { VoiceAgentModel } from "../models/VoiceAgent.js";
 import { HttpError } from "../utils/httpError.js";
 import type { AgentToolRunResult, AgentWebhookTool } from "./agentToolService.js";
 import { nativeClinicAppointmentTools } from "./nativeAppointmentService.js";
+import {
+  parseClock24h,
+  resolveNaturalBookingDate,
+  scheduleBookingFollowUp,
+} from "./followUpSchedulerService.js";
+import { resolveZonedDate, safeIanaTimezone } from "../utils/zonedTime.js";
 
 type Parameter = { name: string; type: "string" | "number" | "boolean" | "object"; description: string; required: boolean };
 type NativeToolDefinition = {
@@ -198,7 +204,7 @@ export async function executeNativeWorkflowTool(tool: AgentWebhookTool, args: Re
     const ownerId = cleanText(context.owner_id, 160);
     const agentId = cleanText(context.agent_id, 160);
     if (!ownerId || !isValidObjectId(agentId)) throw new HttpError(400, "Workflow tool context is missing.");
-    const agent = await VoiceAgentModel.findOne({ _id: agentId, ownerId }).select("guidedSetup tools");
+    const agent = await VoiceAgentModel.findOne({ _id: agentId, ownerId }).select("guidedSetup tools autoFollowUp nativeAppointments");
     if (!agent || !["native", "requests"].includes(agent.guidedSetup?.integrationMode ?? "") || agent.guidedSetup?.templateId !== matched.templateId
       || !agent.tools.some((configured) => configured.enabled && configured.managedBy === "vozon" && configured.name === tool.name && configured.url === tool.url)) {
       throw new HttpError(409, "This Vozon workflow tool is not enabled for the agent.");
@@ -234,6 +240,44 @@ export async function executeNativeWorkflowTool(tool: AgentWebhookTool, args: Re
           { dedupeKey }, { $setOnInsert: recordInput }, { upsert: true, new: true, setDefaultsOnInsert: true },
         )
       : await NativeWorkflowRecordModel.create(recordInput);
+    const followUpBookingKinds = new Set([
+      "appointment_request",
+      "restaurant_reservation",
+      "hotel_booking",
+      "site_visit",
+      "service_booking",
+      "payment_promise",
+    ]);
+    if (agent.autoFollowUp?.enabled && followUpBookingKinds.has(matched.definition.kind)) {
+      const tz = safeIanaTimezone(agent.autoFollowUp.timezone || agent.nativeAppointments?.timezone, "Asia/Kolkata");
+      const rawDate = data.date || data.preferredDate || data.checkIn || data.promiseDate || "";
+      const isoDate = resolveNaturalBookingDate(rawDate, new Date(), tz);
+      const clock = parseClock24h(data.time || data.preferredTime || "") || "10:00";
+      const bookingAt = isoDate ? resolveZonedDate(isoDate, clock, tz) : null;
+      if (bookingAt) {
+        const serviceLabel = cleanText(
+          String(data.serviceType || data.property || data.roomPreference || data.provider || matched.definition.kind.replaceAll("_", " ")),
+          200,
+        );
+        await scheduleBookingFollowUp({
+          ownerId,
+          agentId,
+          sourceType: "workflow_record",
+          sourceId: String(record._id),
+          customerName: contactName || "Customer",
+          customerPhone: contactPhone,
+          serviceLabel,
+          providerName: cleanText(String(data.provider || ""), 160),
+          bookingReference: record.reference,
+          bookingAt,
+          timezone: tz,
+          bookingTimeText: cleanText(String(data.time || data.preferredTime || ""), 60),
+          sourceCallId: callId,
+        }).catch((err) => {
+          console.warn("Could not schedule workflow follow-up:", err instanceof Error ? err.message : err);
+        });
+      }
+    }
     // The existing post-call notification service reads these fields. Email delivery
     // is separate from saving the request and must never be claimed by this tool.
     if (isValidObjectId(callId)) {

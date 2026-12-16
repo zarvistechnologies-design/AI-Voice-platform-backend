@@ -12,6 +12,7 @@ import {
   DEFAULT_LEAD_ANALYZER_PROMPT,
   requestAnalysisJson,
 } from "./leadAnalyzerService.js";
+import { syncBookingFollowUpFromCall } from "./followUpSchedulerService.js";
 
 function rounded(value: number) {
   return Math.round(value * 1_000_000) / 1_000_000;
@@ -582,6 +583,9 @@ export async function finalizeCallIntelligence(
     { runValidators: true },
   );
   if (persisted.matchedCount !== 1) return null;
+  await syncBookingFollowUpFromCall(String(call._id)).catch((err) => {
+    console.warn("Auto follow-up sync from call failed:", err instanceof Error ? err.message : err);
+  });
   if (call.campaignLeadId) {
     const outcome = normalizedCampaignOutcome({
       structuredOutput: call.structuredOutput,
