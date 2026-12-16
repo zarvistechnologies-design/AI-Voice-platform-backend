@@ -84,7 +84,7 @@ export async function validateAutomation(ownerId: string, graph: AutomationGraph
     const required = node.type === "decision" ? ["interested", "callback", "not_interested", "unknown"] : node.type === "condition" ? ["yes", "no"] : node.type === "call" ? ["default", "failed"] : node.type === "end" ? [] : ["default"];
     for (const handle of required) if (!outgoing.some((edge) => edge.sourceHandle === handle)) issues.push({ nodeId: node.id, message: `Connect the ${handle.replaceAll("_", " ")} branch.` });
     if (node.type === "trigger") {
-      if (!["manual", "contact_added", "missed_call", "call_completed", "whatsapp_inbound", "whatsapp_form_submitted", "webhook", "case_created", "case_resolved"].includes(node.config.event ?? "")) issues.push({ nodeId: node.id, message: "Select a supported start event." });
+      if (!["manual", "contact_added", "missed_call", "call_completed", "booking_confirmed", "whatsapp_inbound", "whatsapp_form_submitted", "webhook", "case_created", "case_resolved"].includes(node.config.event ?? "")) issues.push({ nodeId: node.id, message: "Select a supported start event." });
       if (node.config.event === "contact_added") {
         if (!node.config.campaignId || (node.config.campaignId !== "all" && !await CampaignModel.exists({ _id: node.config.campaignId, ownerId }).catch(() => null))) issues.push({ nodeId: node.id, message: "Choose a campaign in this workspace. Only newly imported leads with confirmed workflow consent will start." });
       }
@@ -99,6 +99,10 @@ export async function validateAutomation(ownerId: string, graph: AutomationGraph
         if (node.config.phoneNumberId && node.config.phoneNumberId !== "all" && !await PhoneNumberModel.exists({ _id: node.config.phoneNumberId, ownerId }).catch(() => null)) issues.push({ nodeId: node.id, message: "Choose a valid phone number in this workspace (or All numbers)." });
         if (node.config.campaignId && node.config.campaignId !== "all" && !await CampaignModel.exists({ _id: node.config.campaignId, ownerId }).catch(() => null)) issues.push({ nodeId: node.id, message: "Choose a valid campaign in this workspace (or All campaigns)." });
         if (node.config.consentConfirmed !== "true") issues.push({ nodeId: node.id, message: "Confirm that callers may receive workflow follow-up after calls complete." });
+      }
+      if (node.config.event === "booking_confirmed") {
+        if (node.config.agentId && node.config.agentId !== "all" && !await VoiceAgentModel.exists({ _id: node.config.agentId, ownerId }).catch(() => null)) issues.push({ nodeId: node.id, message: "Choose a valid voice agent in this workspace (or All agents)." });
+        if (node.config.consentConfirmed !== "true") issues.push({ nodeId: node.id, message: "Confirm that booked contacts may receive workflow follow-up." });
       }
       if (node.config.event === "whatsapp_inbound" || node.config.event === "whatsapp_form_submitted") {
         if (node.config.consentConfirmed !== "true") issues.push({ nodeId: node.id, message: "Confirm that WhatsApp contacts may receive workflow follow-up." });
@@ -172,10 +176,17 @@ export async function validateAutomation(ownerId: string, graph: AutomationGraph
     }
     if (node.type === "wait") {
       const mode = node.config.waitMode || "duration";
-      if (!["duration", "whatsapp_reply", "payment_paid", "case_resolved"].includes(mode)) {
+      if (!["duration", "until_booking_time", "whatsapp_reply", "payment_paid", "case_resolved"].includes(mode)) {
         issues.push({ nodeId: node.id, message: "Select a supported wait mode." });
       }
-      if (!Number.isFinite(Number(node.config.minutes)) || Number(node.config.minutes) < 1 || Number(node.config.minutes) > 43200) {
+      if (mode === "until_booking_time") {
+        if (node.config.targetTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(node.config.targetTime.trim())) {
+          issues.push({ nodeId: node.id, message: "Target time must use HH:mm format (e.g. 08:00)." });
+        }
+        if (node.config.timezone) {
+          try { new Intl.DateTimeFormat("en", { timeZone: node.config.timezone }); } catch { issues.push({ nodeId: node.id, message: "Enter a valid IANA time zone." }); }
+        }
+      } else if (!Number.isFinite(Number(node.config.minutes)) || Number(node.config.minutes) < 1 || Number(node.config.minutes) > 43200) {
         issues.push({ nodeId: node.id, message: "Wait timeout/duration must be between 1 minute and 30 days." });
       }
     }

@@ -3,8 +3,11 @@ import { AutomationModel, AutomationRunModel } from "../models/Automation.js";
 import { CampaignLeadModel } from "../models/CampaignLead.js";
 import { CallDetailRecordModel } from "../models/CallDetailRecord.js";
 import { ContactSuppressionModel } from "../models/ContactSuppression.js";
+import { NativeAppointmentModel } from "../models/NativeAppointment.js";
 import { normalizeAutomationGraph } from "./automationDefinitionService.js";
 import { extractCallAutomationContext } from "./automationRuntimeService.js";
+import { normalizeFollowUpPhone } from "./followUpSchedulerService.js";
+import { zonedClockParts } from "../utils/zonedTime.js";
 
 let processing = false;
 const activeStatuses = ["queued", "running", "waiting"];
@@ -38,10 +41,67 @@ export async function processAutomationTriggers(limitPerFlow = 25) {
       try {
         const graph = normalizeAutomationGraph(flow.published as Parameters<typeof normalizeAutomationGraph>[0]);
         const trigger = graph.nodes.find((node) => node.type === "trigger");
-        if (!trigger || !["contact_added", "missed_call", "call_completed"].includes(trigger.config.event)) continue;
+        if (!trigger || !["contact_added", "missed_call", "call_completed", "booking_confirmed"].includes(trigger.config.event)) continue;
         const cursor = String(flow.triggerCursor ?? "");
         const after = flow.publishedAt ?? flow.createdAt;
         const event = trigger.config.event;
+        if (event === "booking_confirmed") {
+          const bookings = await NativeAppointmentModel.find({
+            ownerId: flow.ownerId,
+            status: "booked",
+            createdAt: { $gte: after },
+            ...(trigger.config.agentId && trigger.config.agentId !== "all" ? { agentId: trigger.config.agentId } : {}),
+            ...(cursor && Types.ObjectId.isValid(cursor) ? { _id: { $gt: new Types.ObjectId(cursor) } } : {}),
+          }).sort({ _id: 1 }).limit(limitPerFlow);
+          for (const booking of bookings) {
+            const tz = booking.timezone || "Asia/Kolkata";
+            const phone = normalizeFollowUpPhone(booking.patientPhone, "", tz);
+            const nextCursor = String(booking._id);
+            if (phone && trigger.config.consentConfirmed === "true" && !await ContactSuppressionModel.exists({ ownerId: flow.ownerId, phone })) {
+              if (!await AutomationModel.exists({ _id: flow._id, status: "live", publishedVersion: flow.publishedVersion })) break;
+              if (await AutomationRunModel.countDocuments({ ownerId: flow.ownerId, status: { $in: activeStatuses } }) >= 2000) break;
+              const local = zonedClockParts(booking.startAt, tz);
+              const bookingDate = `${local.year}-${local.month}-${local.day}`;
+              const bookingTimeText = `${local.hour}:${local.minute}`;
+              await AutomationRunModel.findOneAndUpdate(
+                { automationId: flow._id, eventId: `booking:${String(booking._id)}` },
+                {
+                  $setOnInsert: {
+                    ownerId: flow.ownerId,
+                    automationId: flow._id,
+                    version: flow.publishedVersion,
+                    graph,
+                    eventId: `booking:${String(booking._id)}`,
+                    contactName: booking.patientName || "Customer",
+                    contactPhone: phone,
+                    status: "queued",
+                    currentNodeId: trigger.id,
+                    context: {
+                      consentConfirmed: true,
+                      source: "booking_confirmed",
+                      sourceId: String(booking._id),
+                      agentId: String(booking.agentId),
+                      bookingAt: booking.startAt.toISOString(),
+                      bookingDate,
+                      bookingTime: bookingTimeText,
+                      appointmentSlot: booking.startAt.toISOString(),
+                      serviceLabel: booking.appointmentType || "Consultation",
+                      providerName: booking.provider,
+                      bookingReference: booking.bookingReference,
+                      bookingFollowUp: true,
+                    },
+                  },
+                },
+                { upsert: true, new: true },
+              );
+            }
+            await AutomationModel.updateOne(
+              { _id: flow._id, status: "live", publishedVersion: flow.publishedVersion },
+              { $max: { triggerCursor: nextCursor } },
+            );
+          }
+          continue;
+        }
         const isLead = event === "contact_added";
         const isCallCompleted = event === "call_completed";
         const cursorFilter = cursor

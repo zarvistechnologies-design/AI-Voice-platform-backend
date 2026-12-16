@@ -37,6 +37,10 @@ import {
   activateInboundPhoneNumber,
   listNativeAppointments,
   listNativeWorkflowResults,
+  listAgentFollowUps,
+  createAgentFollowUp,
+  cancelAgentFollowUp,
+  retryAgentFollowUp,
   handleTwilioVoiceWebhook,
   handlePlivoVoiceWebhook,
 } from "../controllers/voiceController.js";
@@ -169,6 +173,10 @@ voiceRouter.get("/agents/:agentId/dashboard", requireApiScope("read"), asyncHand
 voiceRouter.get("/agents/:agentId", requireApiScope("read"), asyncHandler(getAgent));
 voiceRouter.get("/agents/:agentId/appointments", requireApiScope("read"), asyncHandler(listNativeAppointments));
 voiceRouter.get("/agents/:agentId/native-results", requireApiScope("read"), asyncHandler(listNativeWorkflowResults));
+voiceRouter.get("/agents/:agentId/follow-ups", requireApiScope("read"), asyncHandler(listAgentFollowUps));
+voiceRouter.post("/agents/:agentId/follow-ups", requireApiScope("calls:trigger"), requireRole("owner", "admin", "member"), requireWhiteLabelWriteAccess, asyncHandler(createAgentFollowUp));
+voiceRouter.post("/agents/:agentId/follow-ups/:followUpId/cancel", requireApiScope("agents:write"), requireRole("owner", "admin", "member"), requireWhiteLabelWriteAccess, asyncHandler(cancelAgentFollowUp));
+voiceRouter.post("/agents/:agentId/follow-ups/:followUpId/retry", requireApiScope("calls:trigger"), requireRole("owner", "admin", "member"), requireWhiteLabelWriteAccess, asyncHandler(retryAgentFollowUp));
 voiceRouter.get("/agent-templates", requireApiScope("read"), asyncHandler(listAgentTemplates));
 voiceRouter.post("/agent-templates/:templateId/preview", requireApiScope("read"), asyncHandler(previewGuidedAgentTemplate));
 voiceRouter.get("/calls", requireApiScope("read"), asyncHandler(listCalls));

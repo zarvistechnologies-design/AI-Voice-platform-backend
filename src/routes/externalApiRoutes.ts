@@ -30,6 +30,8 @@ import {
   listPhoneNumbers,
   listNativeAppointments,
   listNativeWorkflowResults,
+  listAgentFollowUps,
+  createAgentFollowUp,
 } from "../controllers/voiceController.js";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { requireApiScope, requireAuth, requireRole } from "../middleware/auth.js";
@@ -49,6 +51,15 @@ externalApiRouter.use(requireWhiteLabelSubscription, requireWhiteLabelFeature("d
 externalApiRouter.get("/agents", requireApiScope("read"), asyncHandler(listAgents));
 externalApiRouter.get("/agents/:agentId/appointments", requireApiScope("read"), asyncHandler(listNativeAppointments));
 externalApiRouter.get("/agents/:agentId/native-results", requireApiScope("read"), asyncHandler(listNativeWorkflowResults));
+externalApiRouter.get("/agents/:agentId/follow-ups", requireApiScope("read"), asyncHandler(listAgentFollowUps));
+externalApiRouter.post(
+  "/agents/:agentId/follow-ups",
+  requireApiScope("calls:trigger"),
+  requireRole("owner", "admin", "member"),
+  requireWhiteLabelFeature("outboundCalling"),
+  requireWhiteLabelWriteAccess,
+  asyncHandler(createAgentFollowUp),
+);
 externalApiRouter.get("/calls", requireApiScope("read"), asyncHandler(listExternalCalls));
 externalApiRouter.get("/call-logs", requireApiScope("read"), asyncHandler(listExternalCalls));
 externalApiRouter.get("/calls/stream", requireApiScope("read"), asyncHandler(streamCallEvents));

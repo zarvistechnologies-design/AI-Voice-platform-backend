@@ -29,6 +29,7 @@ import {
 } from "./workflowIntegrationsService.js";
 import { normalizeAutomationGraph, whatsAppTemplateIssues, type AutomationGraph, type AutomationNode } from "./automationDefinitionService.js";
 import { evaluateAgenticDecision, generateDynamicWhatsAppMessage } from "./automationDecisionService.js";
+import { computeFollowUpTarget } from "./followUpSchedulerService.js";
 
 let workerRunning = false;
 const leaseMs = 120_000;
@@ -327,6 +328,30 @@ export async function processAutomationRuns(limit = 20) {
               run.context = { ...ctx, waitStartedAt: new Date().toISOString() };
               run.dueAt = new Date(Date.now() + mins * 60_000);
             }
+          } else if (waitMode === "until_booking_time") {
+            const tz = node.config.timezone || "Asia/Kolkata";
+            const targetTime = node.config.targetTime?.trim() || "08:00";
+            const rawSlot = String(ctx.bookingAt || ctx.appointmentSlot || "");
+            const bookingAt = rawSlot ? new Date(rawSlot) : null;
+            if (!bookingAt || Number.isNaN(bookingAt.getTime())) {
+              run.steps.push(step(node, "No scheduled booking date found — continuing immediately"));
+              run.currentNodeId = edgeTarget(graph, node.id, "default");
+            } else {
+              const target = computeFollowUpTarget(
+                bookingAt,
+                tz,
+                { scheduleMode: "booking_day_time", reminderTime: targetTime, offsetValue: 0 },
+              );
+              if (target.followUpAt.getTime() <= Date.now()) {
+                run.steps.push(step(node, `Target time (${target.bookingDate} ${targetTime}) already reached — continuing`));
+                run.currentNodeId = edgeTarget(graph, node.id, "default");
+              } else {
+                run.steps.push(step(node, `Scheduled for booking day ${target.bookingDate} at ${targetTime} (${tz})`, "waiting"));
+                run.status = "waiting";
+                run.waitKind = "delay";
+                run.dueAt = target.followUpAt;
+              }
+            }
           } else {
             run.steps.push(step(node, `Waiting ${mins} minutes`, "waiting"));
             run.status = "waiting"; run.waitKind = "delay";
@@ -464,10 +489,28 @@ export async function processAutomationRuns(limit = 20) {
           run.actionType = "call"; run.actionNodeId = node.id;
           await run.save();
           try {
+            const runCtx = (run.context as Record<string, unknown>) || {};
+            const isBookingFollowUp = runCtx.bookingFollowUp === true || Boolean(runCtx.bookingDate || runCtx.appointmentSlot);
             const result = await startOutboundCall(agent, run.ownerId, dialDestination, phone.number, {
               phoneNumberId: phone.id, callAdmission: admission, telephonyProvider: phone.provider,
               outboundTrunkId: phone.outboundTrunkId,
-              metadata: { automationId: String(run.automationId), automationRunId: run.id, automationVersion: run.version, ContactName: run.contactName || "Customer" },
+              metadata: {
+                automationId: String(run.automationId),
+                automationRunId: run.id,
+                automationVersion: run.version,
+                LeadName: run.contactName || "Customer",
+                ContactName: run.contactName || "Customer",
+                ...(isBookingFollowUp ? {
+                  BookingFollowUp: "true",
+                  AppointmentReminder: "true",
+                  CallPurpose: "booking_followup",
+                  BookingDate: String(runCtx.bookingDate || ""),
+                  BookingTime: String(runCtx.bookingTime || ""),
+                  ServiceLabel: String(runCtx.serviceLabel || ""),
+                  ProviderName: String(runCtx.providerName || ""),
+                  BookingReference: String(runCtx.bookingReference || ""),
+                } : {}),
+              },
               onCallCreated: async (callId) => { await AutomationRunModel.updateOne({ _id: run._id }, { $set: { callId, "context.callStartedAt": new Date().toISOString() } }); },
             });
             run.callId = result.callId;

@@ -907,8 +907,17 @@ function runtimeVariableMap(runtime: AgentRuntime, roomName = ""): Record<string
   const contactVariables = { ...runtime.metadata, ...runtime.variables };
   const contactVariable = (normalizedKey: string) => Object.entries(contactVariables)
     .find(([key, value]) => normalizedVariableKey(key) === normalizedKey && typeof value === "string" && value.trim())?.[1];
-  const leadName = [runtime.variables.LeadName, runtime.metadata.LeadName]
-    .find((value) => typeof value === "string" && value.trim()) as string | undefined;
+  const leadName = [
+    runtime.variables.LeadName,
+    runtime.metadata.LeadName,
+    runtime.variables.ContactName,
+    runtime.metadata.ContactName,
+  ]
+    .find((value) => {
+      if (typeof value !== "string") return false;
+      const lower = value.trim().toLowerCase();
+      return Boolean(lower) && !["unknown", "customer", "guest", "user", "caller", "na", "n/a", "none", "null"].includes(lower);
+    }) as string | undefined;
   const metadataEmail = Object.entries(contactVariables)
     .find(([key, value]) => normalizedVariableKey(key).endsWith("email") && typeof value === "string" && value.trim())?.[1];
   const leadEmail = [runtime.variables.LeadEmail, runtime.metadata.LeadEmail, metadataEmail]
@@ -1299,6 +1308,25 @@ function sessionContextLines(variables: Record<string, string>) {
     `- ToPhone: ${variables.ToPhone || "unknown"}`,
     `- CallId: ${variables.CallId || variables.SessionId || "unknown"}`,
     `- CallDirection: ${variables.CallDirection || "unknown"}`,
+    ...(variables.CallDirection === "outbound" && variables.LeadName
+      ? [`- Recipient / CRM Name: ${variables.LeadName}`]
+      : []),
+    ...bookingFollowUpContextLines(variables),
+  ].filter(Boolean);
+}
+
+function bookingFollowUpContextLines(variables: Record<string, string>) {
+  if (variables.CallDirection !== "outbound") return [];
+  if (variables.BookingFollowUp !== "true" && variables.AppointmentReminder !== "true") return [];
+  return [
+    "Authoritative Scheduled Booking Follow-Up Context (use these exact details after confirming recipient identity):",
+    variables.LeadName ? `- Customer / Patient Name: ${variables.LeadName}` : "",
+    variables.ServiceLabel ? `- Service / Appointment Type: ${variables.ServiceLabel}` : "",
+    variables.ProviderName ? `- Assigned Doctor / Staff: ${variables.ProviderName}` : "",
+    variables.BookingDate ? `- Confirmed Booking Date: ${variables.BookingDate}` : "",
+    variables.BookingTime ? `- Confirmed Booking Time: ${variables.BookingTime}` : "",
+    variables.BookingReference ? `- Booking Reference: ${variables.BookingReference}` : "",
+    variables.CampaignGoal ? `- Follow-Up Goal: ${variables.CampaignGoal}` : "",
   ].filter(Boolean);
 }
 
@@ -1487,6 +1515,7 @@ function buildRealtimeInstructions(runtime: AgentRuntime, roomName = "") {
     "",
     ...conversationLanguageRules(runtime),
     `Call context: today is ${variables.CurrentDate} / ${variables.CurrentISODate} (${variables.CurrentDay}); tomorrow is ${variables.TomorrowDate} / ${variables.TomorrowISODate} (${variables.TomorrowDay}); the day after tomorrow is ${variables.DayAfterTomorrowDate} / ${variables.DayAfterTomorrowISODate} (${variables.DayAfterTomorrowDay}); current time is ${variables.CurrentTime} ${variables.Timezone}.`,
+    ...bookingFollowUpContextLines(variables),
     ...relativeAppointmentDateRules(variables),
     "Keep spoken replies concise and ask one question at a time.",
     resolveOutboundVoicemailPolicy({

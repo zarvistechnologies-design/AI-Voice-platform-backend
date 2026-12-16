@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
 import { isValidObjectId, startSession, type ClientSession } from "mongoose";
 import { SIPTransport } from "@livekit/protocol";
@@ -75,6 +76,14 @@ import {
 import { AgentCampaignSlotModel } from "../models/AgentCampaignSlot.js";
 import { NativeAppointmentModel } from "../models/NativeAppointment.js";
 import { NativeWorkflowRecordModel } from "../models/NativeWorkflowRecord.js";
+import { ScheduledFollowUpModel } from "../models/ScheduledFollowUp.js";
+import {
+  normalizeAutoFollowUpConfig,
+  parseClock24h,
+  resolveNaturalBookingDate,
+  scheduleBookingFollowUp,
+} from "../services/followUpSchedulerService.js";
+import { resolveZonedDate, safeIanaTimezone } from "../utils/zonedTime.js";
 import { cloneAgentKnowledge, deleteAgentKnowledge } from "../services/knowledgeService.js";
 import { missingPricingForStack } from "../services/modelPricingService.js";
 import { effectiveCallLanguage } from "../services/callRecordService.js";
@@ -527,7 +536,7 @@ function sanitizeDtmf(value: unknown) {
   return normalized.slice(0, 80);
 }
 
-function applyAdvancedAgentSettings(agent: VoiceAgentDocument, body: Record<string, unknown>) {
+async function applyAdvancedAgentSettings(agent: VoiceAgentDocument, body: Record<string, unknown>) {
   for (const [field, min, max] of [["maxConcurrentCalls", 1, 100], ["voiceSpeed", 0.5, 2], ["voicePitch", -10, 10]] as const) {
     if (typeof body[field] === "number") agent.set(field, Math.min(max, Math.max(min, body[field])));
   }
@@ -669,6 +678,30 @@ function applyAdvancedAgentSettings(agent: VoiceAgentDocument, body: Record<stri
   }
   if ("prefetchWebhook" in body) agent.prefetchWebhook = optionalUrl(body.prefetchWebhook);
   if ("endOfCallWebhook" in body) agent.endOfCallWebhook = optionalUrl(body.endOfCallWebhook);
+  if (body.autoFollowUp && typeof body.autoFollowUp === "object") {
+    const config = body.autoFollowUp as Record<string, unknown>;
+    const normalized = normalizeAutoFollowUpConfig(
+      config,
+      agent.nativeAppointments?.timezone || "Asia/Kolkata",
+    );
+    if (normalized.targetAgentId) {
+      if (!isValidObjectId(normalized.targetAgentId)) {
+        throw new HttpError(400, "Choose a valid follow-up voice agent.");
+      }
+      const targetExists = await VoiceAgentModel.exists({
+        _id: normalized.targetAgentId,
+        ownerId: agent.ownerId,
+      });
+      if (!targetExists) {
+        throw new HttpError(404, "Selected follow-up voice agent was not found.");
+      }
+    }
+    if (typeof config.reminderTime === "string" && config.reminderTime.trim()
+      && !/^([01]\d|2[0-3]):[0-5]\d$/.test(config.reminderTime.trim())) {
+      throw new HttpError(400, "Follow-up reminder time must use HH:mm format (for example 08:00).");
+    }
+    agent.set("autoFollowUp", normalized);
+  }
   if (body.googleCalendar && typeof body.googleCalendar === "object") {
     const config = body.googleCalendar as Record<string, unknown>;
     agent.set("googleCalendar.enabled", config.enabled === true);
@@ -1083,7 +1116,7 @@ export async function updateVoiceAgentForOrg(
   if (typeof body.temperature === "number") {
     agent.temperature = Math.min(2, Math.max(0, body.temperature));
   }
-  applyAdvancedAgentSettings(agent, body);
+  await applyAdvancedAgentSettings(agent, body);
   if (agent.status === "Live" && agent.guidedSetup?.templateId) {
     assertGuidedIntegrationReady(agent.guidedSetup.integrationMode as GuidedIntegrationMode, agent.tools);
     assertManagedSetupReady(agent.guidedSetup.templateId, agent.guidedSetup.integrationMode as GuidedIntegrationMode, agent.tools);
@@ -1410,6 +1443,88 @@ export async function listNativeWorkflowResults(request: AuthenticatedRequest, r
   response.json({ results });
 }
 
+export async function listAgentFollowUps(request: AuthenticatedRequest, response: Response) {
+  const userId = ownerId(request);
+  const agent = await findAgent(request);
+  const limit = Math.min(200, Math.max(1, Number(request.query.limit) || 100));
+  const followUps = await ScheduledFollowUpModel.find({ ownerId: userId, agentId: agent._id })
+    .sort({ followUpAt: -1 })
+    .limit(limit)
+    .lean();
+  response.json({ followUps });
+}
+
+export async function createAgentFollowUp(request: AuthenticatedRequest, response: Response) {
+  const userId = ownerId(request);
+  const agent = await findAgent(request);
+  const body = (request.body && typeof request.body === "object" ? request.body : {}) as Record<string, unknown>;
+  const customerName = cleanText(body.customerName || body.name) || "Customer";
+  const customerPhone = cleanText(body.customerPhone || body.phone);
+  if (!customerPhone) throw new HttpError(400, "customerPhone is required.");
+
+  const tz = safeIanaTimezone(
+    body.timezone || agent.autoFollowUp?.timezone || agent.nativeAppointments?.timezone,
+    "Asia/Kolkata",
+  );
+  let bookingAt: Date | null = null;
+  if (typeof body.bookingAt === "string" && body.bookingAt.trim()) {
+    const parsed = new Date(body.bookingAt);
+    if (!Number.isNaN(parsed.getTime())) bookingAt = parsed;
+  }
+  if (!bookingAt) {
+    const isoDate = resolveNaturalBookingDate(body.bookingDate || body.date, new Date(), tz);
+    const clock = parseClock24h(body.bookingTime || body.time) || "10:00";
+    bookingAt = isoDate ? resolveZonedDate(isoDate, clock, tz) : null;
+  }
+  if (!bookingAt) throw new HttpError(400, "Provide a valid bookingAt timestamp or bookingDate (YYYY-MM-DD).");
+
+  const sourceId = cleanText(body.sourceId) || `api-${randomUUID()}`;
+  const followUp = await scheduleBookingFollowUp({
+    ownerId: userId,
+    agentId: agent.id,
+    sourceType: body.sourceType === "webhook" ? "webhook" : "manual",
+    sourceId,
+    customerName,
+    customerPhone,
+    serviceLabel: cleanText(body.serviceLabel || body.service) || "Service Booking",
+    providerName: cleanText(body.providerName || body.provider),
+    bookingReference: cleanText(body.bookingReference || body.reference),
+    bookingAt,
+    timezone: tz,
+    bookingTimeText: cleanText(body.bookingTimeText || body.bookingTime || body.time),
+    forceEnable: true,
+  });
+  response.status(201).json({ followUp });
+}
+
+export async function cancelAgentFollowUp(request: AuthenticatedRequest, response: Response) {
+  const userId = ownerId(request);
+  const agent = await findAgent(request);
+  const followUpId = request.params.followUpId;
+  if (!isValidObjectId(followUpId)) throw new HttpError(404, "Follow-up not found.");
+  const followUp = await ScheduledFollowUpModel.findOneAndUpdate(
+    { _id: followUpId, ownerId: userId, agentId: agent._id, status: { $in: ["scheduled", "failed"] } },
+    { $set: { status: "cancelled", error: "Cancelled from dashboard.", leaseUntil: null } },
+    { new: true },
+  ).lean();
+  if (!followUp) throw new HttpError(404, "Active follow-up not found.");
+  response.json({ followUp });
+}
+
+export async function retryAgentFollowUp(request: AuthenticatedRequest, response: Response) {
+  const userId = ownerId(request);
+  const agent = await findAgent(request);
+  const followUpId = request.params.followUpId;
+  if (!isValidObjectId(followUpId)) throw new HttpError(404, "Follow-up not found.");
+  const followUp = await ScheduledFollowUpModel.findOneAndUpdate(
+    { _id: followUpId, ownerId: userId, agentId: agent._id, status: { $in: ["failed", "skipped", "cancelled"] } },
+    { $set: { status: "scheduled", followUpAt: new Date(), error: "", leaseUntil: null } },
+    { new: true },
+  ).lean();
+  if (!followUp) throw new HttpError(404, "Retryable follow-up not found.");
+  response.json({ followUp });
+}
+
 export async function deleteAgent(request: AuthenticatedRequest, response: Response) {
   const userId = ownerId(request);
   const agent = await findAgent(request);
@@ -1421,6 +1536,7 @@ export async function deleteAgent(request: AuthenticatedRequest, response: Respo
   await Promise.all([
     NativeAppointmentModel.deleteMany({ ownerId: userId, agentId: agent._id }),
     NativeWorkflowRecordModel.deleteMany({ ownerId: userId, agentId: agent._id }),
+    ScheduledFollowUpModel.deleteMany({ ownerId: userId, agentId: agent._id }),
   ]);
   await agent.deleteOne();
   await invalidateDashboardCache(userId);

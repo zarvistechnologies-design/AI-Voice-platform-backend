@@ -19,6 +19,7 @@ import { processAutomationRuns } from "./services/automationRuntimeService.js";
 import { processAutomationTriggers } from "./services/automationTriggerService.js";
 import { processScheduledWhatsAppCampaigns, processWhatsAppCaseSlaEscalations } from "./services/whatsappProductionService.js";
 import { processDueWhatsAppFlowDelays, processDueWhatsAppInactivityFollowUps } from "./services/whatsappWebhookService.js";
+import { processDueBookingFollowUps } from "./services/followUpSchedulerService.js";
 
 async function bootstrap() {
   validateEnvironment();
@@ -112,6 +113,11 @@ async function bootstrap() {
     void processDueWhatsAppInactivityFollowUps().catch((error) => console.error("WhatsApp inactivity follow-up worker failed.", error));
   }, 60_000);
   waFollowUpTimer.unref();
+  const bookingFollowUpTimer = setInterval(() => {
+    void processDueBookingFollowUps().catch((error) => console.error("Booking follow-up worker failed.", error));
+  }, 30_000);
+  bookingFollowUpTimer.unref();
+  void processDueBookingFollowUps().catch((error) => console.error("Booking follow-up startup check failed.", error));
 
   let shuttingDown = false;
   async function shutdown(signal: string) {
@@ -129,6 +135,7 @@ async function bootstrap() {
     clearInterval(inactivityNudgeTimer);
     clearInterval(waFlowDelayTimer);
     clearInterval(waFollowUpTimer);
+    clearInterval(bookingFollowUpTimer);
     await exotelVoicebot.close().catch((error) => {
       console.error("Exotel Voicebot shutdown failed.", error);
     });

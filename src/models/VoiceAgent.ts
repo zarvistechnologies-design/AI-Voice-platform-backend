@@ -133,6 +133,26 @@ const voiceAgentSchema = new Schema(
       startTime: { type: String, default: "09:00" },
       endTime: { type: String, default: "17:00" },
     },
+    autoFollowUp: {
+      enabled: { type: Boolean, default: false },
+      triggerOn: {
+        type: String,
+        enum: ["confirmed_booking", "hot_or_booking"],
+        default: "confirmed_booking",
+      },
+      scheduleMode: {
+        type: String,
+        enum: ["booking_day_time", "minutes_before", "days_after"],
+        default: "booking_day_time",
+      },
+      reminderTime: { type: String, trim: true, default: "08:00", maxlength: 10 },
+      offsetValue: { type: Number, min: 0, max: 43200, default: 60 },
+      timezone: { type: String, trim: true, default: "Asia/Kolkata", maxlength: 100 },
+      targetAgentId: { type: String, trim: true, default: "", maxlength: 80 },
+      goalPrompt: { type: String, trim: true, maxlength: 1000, default: "" },
+      maxRetries: { type: Number, min: 0, max: 3, default: 1 },
+      retryDelayMinutes: { type: Number, min: 5, max: 180, default: 20 },
+    },
     firstMessageMode: {
       type: String,
       enum: ["assistant-speaks-first", "user-speaks-first", "model-generated"],
