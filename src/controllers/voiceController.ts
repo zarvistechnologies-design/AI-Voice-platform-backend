@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
 import { isValidObjectId, startSession, type ClientSession } from "mongoose";
 import { SIPTransport } from "@livekit/protocol";
@@ -11,6 +12,7 @@ import {
 } from "../middleware/whiteLabelEntitlements.js";
 import { OrganizationModel } from "../models/Organization.js";
 import { PhoneNumberModel } from "../models/PhoneNumber.js";
+import { ReleasedMasterNumberModel } from "../models/ReleasedMasterNumber.js";
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
 import {
   providerModels,
@@ -84,7 +86,13 @@ import { NativeAppointmentModel } from "../models/NativeAppointment.js";
 import { NativeWorkflowRecordModel } from "../models/NativeWorkflowRecord.js";
 import { cloneAgentKnowledge, deleteAgentKnowledge } from "../services/knowledgeService.js";
 import { missingPricingForStack } from "../services/modelPricingService.js";
-import { effectiveCallLanguage } from "../services/callRecordService.js";
+import { effectiveCallLanguage, organizationCallCapacity } from "../services/callRecordService.js";
+import { razorpayConfigured } from "../services/razorpayService.js";
+import {
+  CONCURRENCY_SLOT_PRICE_INR,
+  DEFAULT_FREE_CONCURRENCY,
+  publicConcurrencyPacks,
+} from "../config/planCatalog.js";
 import { googleSpreadsheetId, createGoogleSpreadsheet } from "../services/googleWorkspaceService.js";
 import { strictAutomaticLanguageSwitchingError } from "../services/languageSwitchingService.js";
 import {
@@ -108,6 +116,11 @@ import {
   phoneNumberMutationLeaseExpiry,
 } from "../services/phoneNumberMutationService.js";
 import { acquirePhoneNumberCallAdmission } from "../services/phoneNumberCallAdmissionService.js";
+import {
+  inferCountryFromPhone,
+  NUMBER_RENEWAL_PERIOD_MS,
+  putMasterNumberInReleasedPool,
+} from "../services/phoneNumberLifecycleService.js";
 import {
   assertAgentModelsAllowed,
   defaultAgentModelStack,
@@ -2378,6 +2391,24 @@ export async function deletePhoneNumber(request: AuthenticatedRequest, response:
       return phone.id;
     });
     phoneMutation.complete();
+    if (phone.provider === "Vobiz" && phone.vobizSource === "master") {
+      await putMasterNumberInReleasedPool({
+        number: phone.number,
+        providerNumberId: phone.providerNumberId,
+        country: inferCountryFromPhone(phone.number, phone.region),
+        region: phone.region,
+        monthlyFee: phone.monthlyFee,
+        currency: phone.currency,
+        releasedFromOrgId: userId,
+        releasedReason: "deleted_by_owner",
+      }).catch((poolError) => {
+        console.warn(JSON.stringify({
+          event: "phone-number-release-pool-upsert-failed",
+          phoneNumber: phone.number,
+          error: poolError instanceof Error ? poolError.message : String(poolError),
+        }));
+      });
+    }
     await invalidateDashboardCache(userId);
     await recordPostCommitAudit(request, {
       action: "phone_number.deleted",
@@ -2426,6 +2457,14 @@ async function saveVobizRoute(input: {
     setupFee: input.number.setup_fee ?? 0,
     monthlyFee: input.number.monthly_fee ?? 0,
     currency: input.number.currency ?? "INR",
+    ...(input.vobizSource === "master"
+      ? {
+          billingStatus: "active" as const,
+          lastBilledAt: new Date(),
+          nextBillingAt: new Date(Date.now() + NUMBER_RENEWAL_PERIOD_MS),
+          graceEndsAt: null,
+        }
+      : {}),
     status: "Needs setup",
     lifecycle: "active",
     mutationToken: input.reservation.token,
@@ -2841,18 +2880,21 @@ export async function browseVobizInventory(request: AuthenticatedRequest, respon
   const userId = ownerId(request);
   const requestedSource = cleanText(request.query.source);
   const preferredSource = requestedSource === "byo" ? "byo" : requestedSource === "master" ? "master" : "auto";
-  const [{ credentials, source, defaultNumberPriceInr }, masterConfig, wallet] = await Promise.all([
+  const [{ credentials, source, defaultNumberPriceInr }, masterConfig, wallet, concurrencyCapacity] = await Promise.all([
     resolveVobizCredentialsForOrg(userId, preferredSource),
     getMasterVobizConfig(),
     ensureCreditWallet(userId),
+    organizationCallCapacity(userId),
   ]);
+  const requestedCountry = cleanText(request.query.country).toUpperCase();
+  const requestedSearch = cleanText(request.query.search);
   const inventory = await listVobizInventory(credentials, {
-    country: cleanText(request.query.country),
-    search: cleanText(request.query.search),
+    country: requestedCountry,
+    search: requestedSearch,
     page: Number(request.query.page) || 1,
     perPage: Number(request.query.perPage) || 25,
   });
-  const items = source === "master" && defaultNumberPriceInr > 0
+  const providerItems = source === "master" && defaultNumberPriceInr > 0
     ? inventory.items.map((item) => {
         const providerMonthly = Number(item.monthly_fee ?? 0);
         const effectiveMonthly = Math.max(defaultNumberPriceInr, providerMonthly);
@@ -2863,12 +2905,59 @@ export async function browseVobizInventory(request: AuthenticatedRequest, respon
         };
       })
     : inventory.items;
+
+  let items = providerItems;
+  if (source === "master" && (Number(request.query.page) || 1) === 1) {
+    const now = new Date();
+    const poolQuery: Record<string, unknown> = {
+      $or: [
+        { status: "available" },
+        { status: "assigning", assignLockExpiresAt: { $lte: now } },
+      ],
+    };
+    if (requestedCountry) {
+      poolQuery.country = requestedCountry;
+    }
+    if (requestedSearch) {
+      const escaped = requestedSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      poolQuery.number = { $regex: escaped, $options: "i" };
+    }
+    const releasedPool = await ReleasedMasterNumberModel.find(poolQuery)
+      .sort({ releasedAt: -1 })
+      .limit(50)
+      .lean();
+    if (releasedPool.length > 0) {
+      const poolNumbers: VobizNumber[] = releasedPool.map((entry) => ({
+        id: entry.providerNumberId || String(entry._id),
+        e164: entry.number,
+        country: entry.country || "IN",
+        region: entry.region || "India",
+        status: "available",
+        setup_fee: 0,
+        monthly_fee: Math.max(defaultNumberPriceInr, Number(entry.monthlyFee ?? 0)),
+        currency: entry.currency || "INR",
+        voice_enabled: true,
+        capabilities: { voice: true },
+      }));
+      const poolE164Set = new Set(poolNumbers.map((n) => n.e164));
+      items = [...poolNumbers, ...providerItems.filter((item) => !poolE164Set.has(item.e164))];
+    }
+  }
+  const inrPerUsd = Number.isFinite(env.costRates.inrPerUsd) && env.costRates.inrPerUsd > 0
+    ? env.costRates.inrPerUsd
+    : 96.5;
   response.json({
     ...inventory,
     items,
     source,
     masterConfigured: masterConfig.configured,
     defaultNumberPriceInr,
+    inrPerUsd,
+    razorpayConfigured: razorpayConfigured(),
+    concurrencyCapacity,
+    concurrencySlotPriceInr: CONCURRENCY_SLOT_PRICE_INR,
+    defaultFreeConcurrency: DEFAULT_FREE_CONCURRENCY,
+    concurrencyPacks: publicConcurrencyPacks,
     wallet: {
       balanceCredits: wallet.balanceCredits,
       currency: wallet.currency,
@@ -2916,6 +3005,16 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
   const userId = ownerId(request);
   const requestedNumber = requireE164(request.body.phoneNumber);
   const reservation = await reservePhoneNumber(userId, requestedNumber, { operation: "purchase" });
+  let claimedPoolToken = "";
+  const releaseClaimedPoolLock = async () => {
+    if (!claimedPoolToken) return;
+    const tokenToRelease = claimedPoolToken;
+    claimedPoolToken = "";
+    await ReleasedMasterNumberModel.updateOne(
+      { number: requestedNumber, assignLockToken: tokenToRelease },
+      { $set: { status: "available", assignLockToken: "", assignLockExpiresAt: null } },
+    ).catch(() => undefined);
+  };
 
   try {
     const requestedSource = cleanText(request.body.source);
@@ -2944,21 +3043,63 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
     let feeCurrency = cleanText(request.body.currency, "INR").toUpperCase();
 
     if (!vobizNumber) {
+      let claimedPoolEntry: {
+        monthlyFee?: number;
+        currency?: string;
+        country?: string;
+        region?: string;
+        providerNumberId?: string;
+      } | null = null;
+
       if (vobizSource === "master") {
-        // Resolve authoritative fee from Master Vobiz inventory / platform default and debit prepaid wallet first.
-        const inventoryLookup = await listVobizInventory(credentials, {
-          country: cleanText(request.body.country) || undefined,
-          search: requestedNumber.replace(/^\+/, ""),
-          perPage: 25,
-        }).catch(() => ({ items: [] as VobizNumber[] }));
-        const matched = inventoryLookup.items.find((item) => item.e164 === requestedNumber);
-        const setupFee = Math.max(0, Number(matched?.setup_fee ?? 0));
-        const monthlyFee = Math.max(0, Number(matched?.monthly_fee ?? 0));
+        const now = new Date();
+        const lockToken = randomUUID();
+        const claimed = await ReleasedMasterNumberModel.findOneAndUpdate(
+          {
+            number: requestedNumber,
+            $or: [
+              { status: "available" },
+              { status: "assigning", assignLockExpiresAt: { $lte: now } },
+            ],
+          },
+          {
+            $set: {
+              status: "assigning",
+              assignLockToken: lockToken,
+              assignLockExpiresAt: new Date(now.getTime() + 5 * 60_000),
+            },
+          },
+          { new: true },
+        ).lean();
+        if (claimed) {
+          claimedPoolToken = lockToken;
+          claimedPoolEntry = claimed;
+        }
+      }
+
+      if (vobizSource === "master") {
+        // Resolve authoritative fee from reclaimed pool or Master Vobiz inventory and debit prepaid wallet first.
+        let setupFee = 0;
+        let monthlyFee = 0;
+        if (claimedPoolEntry) {
+          setupFee = 0;
+          monthlyFee = Math.max(0, Number(claimedPoolEntry.monthlyFee ?? 0));
+          feeCurrency = (claimedPoolEntry.currency || cleanText(request.body.currency, "INR")).toUpperCase();
+        } else {
+          const inventoryLookup = await listVobizInventory(credentials, {
+            country: cleanText(request.body.country) || undefined,
+            search: requestedNumber.replace(/^\+/, ""),
+            perPage: 25,
+          }).catch(() => ({ items: [] as VobizNumber[] }));
+          const matched = inventoryLookup.items.find((item) => item.e164 === requestedNumber);
+          setupFee = Math.max(0, Number(matched?.setup_fee ?? 0));
+          monthlyFee = Math.max(0, Number(matched?.monthly_fee ?? 0));
+          feeCurrency = (matched?.currency || cleanText(request.body.currency, "INR")).toUpperCase();
+        }
         const providerTotal = setupFee + monthlyFee;
         const effectiveTotal = defaultNumberPriceInr > 0
           ? Math.max(defaultNumberPriceInr, providerTotal)
           : providerTotal;
-        feeCurrency = (matched?.currency || cleanText(request.body.currency, "INR")).toUpperCase();
         const wallet = await ensureCreditWallet(userId);
         const inrPerUsd = Number.isFinite(env.costRates.inrPerUsd) && env.costRates.inrPerUsd > 0
           ? env.costRates.inrPerUsd
@@ -2971,35 +3112,64 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
               ? effectiveTotal * inrPerUsd
               : effectiveTotal;
         }
-        const debitResult = await deductWalletForPhoneNumber({
-          orgId: userId,
-          phoneNumber: requestedNumber,
-          amountInWalletCurrency: chargeInWalletCurrency,
-          idempotencyKey: reservation.idempotencyKey,
-          description: `Vobiz number purchase (${requestedNumber})`,
-          metadata: {
-            vobizSource: "master",
-            setupFee,
-            monthlyFee,
-            sourceCurrency: feeCurrency,
-          },
-        });
-        walletDebitedAmount = debitResult.debitedAmount;
+        try {
+          const debitResult = await deductWalletForPhoneNumber({
+            orgId: userId,
+            phoneNumber: requestedNumber,
+            amountInWalletCurrency: chargeInWalletCurrency,
+            idempotencyKey: reservation.idempotencyKey,
+            description: `Vobiz number purchase (${requestedNumber})`,
+            metadata: {
+              vobizSource: "master",
+              fromReleasedPool: Boolean(claimedPoolEntry),
+              setupFee,
+              monthlyFee,
+              sourceCurrency: feeCurrency,
+            },
+          });
+          walletDebitedAmount = debitResult.debitedAmount;
+        } catch (debitError) {
+          await releaseClaimedPoolLock();
+          throw debitError;
+        }
       }
 
       await reservation.assertHeld();
       await reservation.beginPurchaseAttempt();
       try {
-        vobizNumber = await purchaseVobizNumber(
-          credentials,
-          requestedNumber,
-          cleanText(request.body.currency),
-          reservation.idempotencyKey,
-        );
+        if (claimedPoolEntry) {
+          try {
+            vobizNumber = await findVobizOwnedNumber(credentials, requestedNumber);
+          } catch (ownedErr) {
+            if (ownedErr instanceof HttpError && ownedErr.statusCode === 404) {
+              await ReleasedMasterNumberModel.deleteOne({
+                number: requestedNumber,
+                assignLockToken: claimedPoolToken,
+              }).catch(() => undefined);
+              claimedPoolToken = "";
+              vobizNumber = await purchaseVobizNumber(
+                credentials,
+                requestedNumber,
+                cleanText(request.body.currency),
+                reservation.idempotencyKey,
+              );
+            } else {
+              throw ownedErr;
+            }
+          }
+        } else {
+          vobizNumber = await purchaseVobizNumber(
+            credentials,
+            requestedNumber,
+            cleanText(request.body.currency),
+            reservation.idempotencyKey,
+          );
+        }
       } catch (error) {
         if (error instanceof VobizPurchaseUnconfirmedError) {
           await reservation.markPurchaseUnconfirmed().catch(() => undefined);
         } else {
+          await releaseClaimedPoolLock();
           if (walletDebitedAmount > 0) {
             await refundWalletForPhoneNumber({
               orgId: userId,
@@ -3032,6 +3202,7 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
       monthly_fee: effectiveMonthlyFee,
       currency: vobizNumber.currency ?? feeCurrency,
     };
+    const now = new Date();
     const phone = agent
       ? await saveVobizRoute({
           userId,
@@ -3061,10 +3232,24 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
             setupFee: enrichedNumber.setup_fee ?? 0,
             monthlyFee: enrichedNumber.monthly_fee ?? 0,
             currency: enrichedNumber.currency ?? cleanText(request.body.currency, "INR"),
+            ...(vobizSource === "master"
+              ? {
+                  billingStatus: "active" as const,
+                  lastBilledAt: now,
+                  nextBillingAt: new Date(now.getTime() + NUMBER_RENEWAL_PERIOD_MS),
+                  graceEndsAt: null,
+                }
+              : {}),
             status: "Needs setup",
           }).catch((error: unknown) => rethrowPhoneNumberWriteError(error, userId, requestedNumber));
         })();
     if (!phone) throw new HttpError(500, "The purchased phone number could not be saved.");
+    if (claimedPoolToken) {
+      await ReleasedMasterNumberModel.deleteOne({
+        number: requestedNumber,
+        assignLockToken: claimedPoolToken,
+      }).catch(() => undefined);
+    }
     await reservation.finalize(String(phone._id));
     await recordPostCommitAudit(request, {
       action: "phone_number.purchased",
@@ -3076,6 +3261,8 @@ export async function purchasePhoneNumber(request: AuthenticatedRequest, respons
   } catch (error) {
     if (error instanceof VobizPurchaseUnconfirmedError) {
       await reservation.markPurchaseUnconfirmed().catch(() => undefined);
+    } else {
+      await releaseClaimedPoolLock();
     }
     throw error;
   } finally {

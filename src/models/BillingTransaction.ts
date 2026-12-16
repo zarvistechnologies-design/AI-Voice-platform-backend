@@ -34,7 +34,7 @@ const billingTransactionSchema = new Schema(
     },
     category: {
       type: String,
-      enum: ["payment", "call", "adjustment", "auto_reload", "phone_number", "plan"],
+      enum: ["payment", "call", "adjustment", "auto_reload", "phone_number", "plan", "concurrency"],
       required: true,
       index: true,
     },

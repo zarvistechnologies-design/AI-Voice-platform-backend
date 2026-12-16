@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { startSession, type ClientSession, type Types } from "mongoose";
 
 import { env } from "../config/env.js";
+import { DEFAULT_FREE_CONCURRENCY } from "../config/planCatalog.js";
+import { BillingSubscriptionModel } from "../models/BillingSubscription.js";
 import { CallDetailRecordModel } from "../models/CallDetailRecord.js";
 import { CampaignLeadModel } from "../models/CampaignLead.js";
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
@@ -374,12 +376,26 @@ export async function organizationCallCapacity(ownerId: string): Promise<Organiz
     .select("+activeCallSlots status limitsSnapshot")
     .lean();
   if (!subscription) {
+    const directSub = await BillingSubscriptionModel.findOne({ orgId: ownerId })
+      .select("+activeCallSlots concurrentCallLimit status")
+      .lean();
+    const effectiveLimit =
+      directSub && typeof directSub.concurrentCallLimit === "number" && directSub.concurrentCallLimit >= 0
+        ? Math.floor(directSub.concurrentCallLimit)
+        : DEFAULT_FREE_CONCURRENCY;
+
+    const legacyOpen = await CallDetailRecordModel.countDocuments({
+      ownerId,
+      status: { $in: ["initiated", "ringing", "active"] },
+      capacitySlotReserved: { $ne: true },
+    });
+    const reserved = Math.max(0, Number(directSub?.activeCallSlots ?? 0));
     return {
-      limit: null,
-      reserved: 0,
-      legacyOpen: 0,
-      available: null,
-      subscriptionStatus: "",
+      limit: effectiveLimit,
+      reserved,
+      legacyOpen,
+      available: Math.max(0, effectiveLimit - reserved - legacyOpen),
+      subscriptionStatus: directSub?.status ?? "active",
     };
   }
 
@@ -404,7 +420,59 @@ async function reserveWhiteLabelCallSlot(ownerId: string, session: ClientSession
   const subscription = await WhiteLabelSubscriptionModel.findOne({ orgId: ownerId })
     .select("+activeCallSlots status limitsSnapshot")
     .session(session);
-  if (!subscription) return false;
+  if (!subscription) {
+    const directSub = await BillingSubscriptionModel.findOneAndUpdate(
+      { orgId: ownerId },
+      {
+        $setOnInsert: {
+          orgId: ownerId,
+          plan: "free",
+          status: "active",
+          provider: "internal",
+          concurrentCallLimit: DEFAULT_FREE_CONCURRENCY,
+        },
+      },
+      { new: true, upsert: true, runValidators: true, session },
+    ).select("+activeCallSlots concurrentCallLimit status");
+
+    const effectiveLimit =
+      typeof directSub.concurrentCallLimit === "number" && directSub.concurrentCallLimit >= 0
+        ? Math.floor(directSub.concurrentCallLimit)
+        : DEFAULT_FREE_CONCURRENCY;
+
+    const legacyOpenCalls = await CallDetailRecordModel.countDocuments({
+      ownerId,
+      status: { $in: ["initiated", "ringing", "active"] },
+      capacitySlotReserved: { $ne: true },
+    }).session(session);
+
+    const reserved = await BillingSubscriptionModel.findOneAndUpdate(
+      {
+        _id: directSub._id,
+        $expr: {
+          $lt: [
+            { $add: [{ $ifNull: ["$activeCallSlots", 0] }, legacyOpenCalls] },
+            { $ifNull: ["$concurrentCallLimit", DEFAULT_FREE_CONCURRENCY] },
+          ],
+        },
+      },
+      {
+        $inc: { activeCallSlots: 1 },
+        ...(typeof directSub.concurrentCallLimit !== "number"
+          ? { $set: { concurrentCallLimit: DEFAULT_FREE_CONCURRENCY } }
+          : {}),
+      },
+      { new: true, session },
+    ).select("+activeCallSlots");
+
+    if (!reserved) {
+      throw new HttpError(
+        429,
+        `Concurrency limit of ${effectiveLimit} active calls has been reached. Buy more concurrency slots in Phone Numbers or Billing.`,
+      );
+    }
+    return true;
+  }
   if (subscription.status !== "active" && subscription.status !== "trialing") {
     throw new HttpError(402, `Customer subscription is ${subscription.status}. Resolve billing before starting calls.`);
   }
@@ -530,11 +598,18 @@ async function releaseWhiteLabelCallSlot(callId: Types.ObjectId, ownerId: unknow
         { new: true, session },
       ).select("+capacitySlotReserved");
       if (!claimed) return;
-      await WhiteLabelSubscriptionModel.updateOne(
+      const wlResult = await WhiteLabelSubscriptionModel.updateOne(
         { orgId: String(ownerId), activeCallSlots: { $gt: 0 } },
         { $inc: { activeCallSlots: -1 } },
         { session },
       );
+      if (wlResult.matchedCount === 0) {
+        await BillingSubscriptionModel.updateOne(
+          { orgId: String(ownerId), activeCallSlots: { $gt: 0 } },
+          { $inc: { activeCallSlots: -1 } },
+          { session },
+        );
+      }
     });
   } finally {
     await session.endSession();

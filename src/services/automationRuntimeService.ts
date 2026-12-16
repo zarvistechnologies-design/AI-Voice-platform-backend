@@ -55,6 +55,46 @@ function outcomeFromCall(call: { structuredOutput?: unknown; tags?: string[]; tr
   });
 }
 
+export function extractCallAutomationContext(call: {
+  _id?: unknown;
+  structuredOutput?: unknown;
+  tags?: string[];
+  transcript?: Array<{ role?: string; text?: string }>;
+  callbackRequested?: boolean;
+  callbackDetails?: { reason?: string } | null;
+  voicemailDetected?: boolean;
+  status: string;
+  endReason?: string;
+} | null) {
+  const outcome = call ? outcomeFromCall(call) : "unknown";
+  const structured = (call?.structuredOutput && typeof call.structuredOutput === "object")
+    ? (call.structuredOutput as Record<string, unknown>)
+    : null;
+  const transcriptSnippet = (call?.transcript ?? [])
+    .map((turn) => {
+      const text = (turn.text ?? "").trim();
+      if (!text) return "";
+      return `${turn.role === "user" ? "Customer" : "Assistant"}: ${text}`;
+    })
+    .filter(Boolean)
+    .slice(-14)
+    .join("\n")
+    .slice(-2200);
+  const callSummaryParts = [
+    structured?.summary,
+    structured?.callSummary,
+    structured?.notes,
+    call?.callbackDetails?.reason,
+  ].map((value) => String(value ?? "").trim()).filter(Boolean);
+  if (transcriptSnippet) callSummaryParts.push(transcriptSnippet);
+  const callSummary = callSummaryParts.join("\n").slice(-2400);
+  return {
+    outcome,
+    ...(call?._id ? { callId: String(call._id) } : {}),
+    ...(callSummary ? { callSummary } : {}),
+  };
+}
+
 export async function recoverExpiredAutomationRuns(now = new Date()) {
   const expired = { status: "running", leaseUntil: { $lt: now } };
   // A recorded call ID can be observed after a crash without placing another call.
@@ -75,6 +115,21 @@ export async function recoverExpiredAutomationRuns(now = new Date()) {
     { ...expired, actionType: { $in: ["", null] } },
     { $set: { status: "queued", dueAt: now, leaseUntil: null }, $inc: { __v: 1 } },
   );
+}
+
+function parseAutomationMediaUrls(raw?: string): string[] {
+  return String(raw || "")
+    .split(/[\n,]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => {
+      if (!entry) return false;
+      try {
+        const parsed = new URL(entry);
+        return parsed.protocol === "https:" || parsed.protocol === "http:";
+      } catch {
+        return false;
+      }
+    });
 }
 
 async function upsertAutomationWhatsAppConversation(params: {
@@ -494,9 +549,14 @@ export async function processAutomationRuns(limit = 20) {
           const localTemplate = node.config.templateName
             ? await WhatsAppTemplateModel.findOne({ ownerId: run.ownerId, name: node.config.templateName }).catch(() => null)
             : null;
+          const isCustomMode = node.config.messageMode === "custom";
+          const isDirectMode = node.config.messageMode === "ai_dynamic" || isCustomMode;
+          const mediaUrls = parseAutomationMediaUrls(node.config.mediaUrls || node.config.mediaUrl);
 
           let renderedText = "";
-          if (node.config.messageMode === "ai_dynamic") {
+          if (isCustomMode) {
+            renderedText = replaceVars(String(node.config.customMessage || node.config.aiPrompt || "").trim());
+          } else if (node.config.messageMode === "ai_dynamic") {
             const promptHint = node.config.aiPrompt || "Follow up warmly with the customer regarding their inquiry and next steps.";
             const fallbackText = replaceVars(
               `Hi ${run.contactName || "there"}! ${promptHint}\n\nReply anytime if you'd like to schedule or speak with our specialist.`,
@@ -530,11 +590,12 @@ export async function processAutomationRuns(limit = 20) {
 
           let metaMessageId = "";
           let sendWarning = "";
+          const sentMediaRecords: Array<{ url: string; messageId: string }> = [];
           if (integration?.secretEncrypted) {
             const token = decryptSecret(integration.secretEncrypted);
             const wabaId = String((integration.metadata as Record<string, unknown> | null)?.wabaId ?? "");
             try {
-              if (node.config.messageMode !== "ai_dynamic" && wabaId && node.config.templateName) {
+              if (!isDirectMode && wabaId && node.config.templateName) {
                 const language = node.config.language || localTemplate?.language || "en";
                 const metaTemplate = await getWhatsAppTemplate(wabaId, token, node.config.templateName, language);
                 if (!metaTemplate) throw new Error(`Template ${node.config.templateName} was not found in Meta with language ${language}.`);
@@ -551,14 +612,29 @@ export async function processAutomationRuns(limit = 20) {
                   template: { name: node.config.templateName, language: { code: metaTemplate.language }, components },
                 });
                 metaMessageId = result.messageId;
-              } else if (node.config.messageMode !== "ai_dynamic") {
+              } else if (!isDirectMode) {
                 throw new Error("Choose an approved template and connect a WhatsApp Business account with a valid WABA ID.");
-              } else {
+              } else if (renderedText) {
                 const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
                   type: "text",
                   text: renderedText,
                 });
                 metaMessageId = result.messageId;
+              }
+
+              for (const imgUrl of mediaUrls) {
+                try {
+                  const imgRes = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
+                    type: "image",
+                    image: { link: imgUrl },
+                  });
+                  if (imgRes.messageId) {
+                    sentMediaRecords.push({ url: imgUrl, messageId: imgRes.messageId });
+                    if (!metaMessageId) metaMessageId = imgRes.messageId;
+                  }
+                } catch (imgErr) {
+                  console.warn("Workflow WhatsApp image send failed:", imgUrl, imgErr);
+                }
               }
             } catch (err) {
               sendWarning = err instanceof Error ? err.message : "Meta WhatsApp send failed";
@@ -577,22 +653,33 @@ export async function processAutomationRuns(limit = 20) {
             ownerId: run.ownerId,
             contactPhone: cleanPhone,
             contactName: run.contactName || "Customer",
-            lastMessageText: renderedText,
+            lastMessageText: renderedText || `${sentMediaRecords.length} property photo(s)`,
             phoneNumberId: integration?.accountId,
             displayPhoneNumber: String((integration?.metadata as Record<string, unknown> | undefined)?.displayPhoneNumber || ""),
             tags: ["Workflow"],
           });
-          await WhatsAppMessageModel.create({
-            ownerId: run.ownerId,
-            conversationId: conv._id,
-            direction: "outbound",
-            senderPhone: String((integration?.metadata as Record<string, unknown> | undefined)?.displayPhoneNumber || "Workflow AI"),
-            recipientPhone: cleanPhone,
-            type: node.config.messageMode === "ai_dynamic" ? "text" : "template",
-            content: renderedText,
-            status: "sent",
-            metaMessageId: recordedMsgId,
-          });
+          const senderDisplay = String((integration?.metadata as Record<string, unknown> | undefined)?.displayPhoneNumber || "Workflow AI");
+          const outgoingRecords: Array<{ type: "text" | "template" | "image"; content: string; metaMessageId: string }> = [
+            ...(renderedText || !isDirectMode
+              ? [{ type: (isDirectMode ? "text" : "template") as "text" | "template", content: renderedText, metaMessageId: recordedMsgId }]
+              : []),
+            ...sentMediaRecords.map((rec) => ({ type: "image" as const, content: rec.url, metaMessageId: rec.messageId })),
+          ];
+          if (outgoingRecords.length > 0) {
+            await WhatsAppMessageModel.insertMany(
+              outgoingRecords.map((rec) => ({
+                ownerId: run.ownerId,
+                conversationId: conv._id,
+                direction: "outbound",
+                senderPhone: senderDisplay,
+                recipientPhone: cleanPhone,
+                type: rec.type,
+                content: rec.content,
+                status: "sent",
+                metaMessageId: rec.metaMessageId,
+              })),
+            );
+          }
 
           run.whatsappMessageId = recordedMsgId;
           run.whatsappSentAt = new Date();
@@ -601,7 +688,8 @@ export async function processAutomationRuns(limit = 20) {
             whatsappStatus: "sent",
             whatsappMessageId: recordedMsgId,
           };
-          run.steps.push(step(node, `WhatsApp accepted by Meta (${node.config.templateName || "AI Message"}): ${recordedMsgId}; awaiting delivery`, "waiting"));
+          const mediaSummary = sentMediaRecords.length > 0 ? ` + ${sentMediaRecords.length} photo(s)` : "";
+          run.steps.push(step(node, `WhatsApp accepted by Meta (${node.config.templateName || (isCustomMode ? "Custom Message" : "AI Message")}${mediaSummary}): ${recordedMsgId}; awaiting delivery`, "waiting"));
           run.status = "waiting"; run.waitKind = "whatsapp_delivery"; run.dueAt = new Date(Date.now() + 15_000);
           run.actionType = ""; run.actionNodeId = ""; run.leaseUntil = null;
           await run.save(); continue;

@@ -9,11 +9,23 @@ import {
   ensureCreditWallet,
   getPerCallAllowanceStatus,
   planCatalog,
+  purchaseConcurrencyFromWallet,
   recentCreditTransactions,
   updateAutoReloadSettings,
   whiteLabelPeriodMinutes,
 } from "../services/billingService.js";
-import { callingPlans, publicCallingPlans, publicWhatsAppPlans, whatsappPlans, type CallingPlanId, type WhatsAppPlanId } from "../config/planCatalog.js";
+import {
+  CONCURRENCY_SLOT_PRICE_INR,
+  DEFAULT_FREE_CONCURRENCY,
+  callingPlans,
+  publicCallingPlans,
+  publicConcurrencyPacks,
+  publicWhatsAppPlans,
+  whatsappPlans,
+  type CallingPlanId,
+  type WhatsAppPlanId,
+} from "../config/planCatalog.js";
+import { organizationCallCapacity } from "../services/callRecordService.js";
 import { HttpError } from "../utils/httpError.js";
 import { razorpayConfigured } from "../services/razorpayService.js";
 import { env } from "../config/env.js";
@@ -169,7 +181,10 @@ export async function billingSummary(request: AuthenticatedRequest, response: Re
     recentCreditTransactions(id, 25),
     OrganizationModel.findById(id).select("name billingProfile").lean(),
   ]);
-  const callAllowance = await getPerCallAllowanceStatus(id, subscription, wallet);
+  const [callAllowance, concurrencyCapacity] = await Promise.all([
+    getPerCallAllowanceStatus(id, subscription, wallet),
+    organizationCallCapacity(id),
+  ]);
   const billingMode = subscription.billingMode ?? "default";
   const activeCallingPlan = callingPlans[(subscription.plan as CallingPlanId) ?? "free"] ?? callingPlans.free;
   const activeWhatsAppPlan = subscription.whatsappPlan
@@ -195,6 +210,10 @@ export async function billingSummary(request: AuthenticatedRequest, response: Re
     billingModel: billingMode === "per_call" ? "per_call" : "pay_as_you_go",
     billingMode,
     callAllowance,
+    concurrencyCapacity,
+    concurrencySlotPriceInr: CONCURRENCY_SLOT_PRICE_INR,
+    defaultFreeConcurrency: DEFAULT_FREE_CONCURRENCY,
+    concurrencyPacks: publicConcurrencyPacks,
     callingPlans: publicCallingPlans,
     whatsappPlans: publicWhatsAppPlans,
     activeCallingPlan,
@@ -280,4 +299,28 @@ export async function listBillingTransactions(request: AuthenticatedRequest, res
     Number(request.query.limit) || 50,
     Boolean(request.organization?.whiteLabelAccountId),
   ) });
+}
+
+export async function buyConcurrencyFromWallet(request: AuthenticatedRequest, response: Response) {
+  const id = orgId(request);
+  const additionalSlots = Number(request.body?.additionalSlots);
+  const idempotencyKey = typeof request.body?.idempotencyKey === "string"
+    ? request.body.idempotencyKey.trim().slice(0, 100)
+    : undefined;
+  const result = await purchaseConcurrencyFromWallet({
+    orgId: id,
+    additionalSlots,
+    idempotencyKey: idempotencyKey || undefined,
+  });
+  const concurrencyCapacity = await organizationCallCapacity(id);
+  response.status(201).json({
+    success: true,
+    slotsAdded: result.slotsAdded,
+    previousLimit: result.previousLimit,
+    concurrentCallLimit: result.concurrentCallLimit,
+    costInr: result.costInr,
+    wallet: result.wallet,
+    subscription: result.subscription,
+    concurrencyCapacity,
+  });
 }

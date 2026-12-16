@@ -27,6 +27,9 @@ const billingSubscriptionSchema = new Schema(
       index: true,
     },
     dailyCallLimit: { type: Number, min: 0, default: null },
+    concurrentCallLimit: { type: Number, min: 0, default: null },
+    activeCallSlots: { type: Number, min: 0, default: 0, select: false },
+    concurrencyPeriodEnd: { type: Date },
     customPerMinuteInr: { type: Number, min: 0, default: null },
     whatsappPlan: {
       type: String,

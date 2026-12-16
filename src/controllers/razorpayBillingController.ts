@@ -10,8 +10,8 @@ import { CreditWalletModel } from "../models/CreditWallet.js";
 import { OrganizationModel } from "../models/Organization.js";
 import { RazorpayWebhookEventModel } from "../models/RazorpayWebhookEvent.js";
 import { UserModel } from "../models/User.js";
-import { activateOrgPlanOrCallPack, ensureCreditWallet, recordCreditTopUp } from "../services/billingService.js";
-import { findPurchasablePlan } from "../config/planCatalog.js";
+import { activateOrgConcurrencyPack, activateOrgPlanOrCallPack, ensureCreditWallet, recordCreditTopUp } from "../services/billingService.js";
+import { findConcurrencyPack, findPurchasablePlan } from "../config/planCatalog.js";
 import { sendTransactionalEmail } from "../services/emailService.js";
 import { renderTaxInvoiceHtml } from "../services/invoiceTemplate.js";
 import { razorpayConfigured, razorpayRequest } from "../services/razorpayService.js";
@@ -544,6 +544,134 @@ async function persistPlanOrderPayment(order: RazorpayOrder, payment: RazorpayPa
   return { ...activated, invoice };
 }
 
+async function persistConcurrencyOrderPayment(order: RazorpayOrder, payment: RazorpayPayment) {
+  const orgId = order.notes?.orgId;
+  const packId = order.notes?.packId;
+  if (!orgId || !packId) throw new HttpError(400, "Razorpay order is missing concurrency pack metadata.");
+  const pack = findConcurrencyPack(packId);
+  if (!pack) throw new HttpError(400, "Unknown concurrency pack in Razorpay order metadata.");
+  if (payment.order_id !== order.id || payment.amount !== order.amount || payment.currency !== order.currency) {
+    throw new HttpError(400, "Razorpay payment does not match its order.");
+  }
+  if (payment.status !== "captured" || order.status !== "paid") {
+    throw new HttpError(409, "Razorpay payment is not captured yet.");
+  }
+  const expectedPricing = rechargePricing(pack.priceInr, 1);
+  if (order.currency !== "INR" || order.amount !== expectedPricing.totalMinor) {
+    throw new HttpError(400, "Razorpay concurrency order amount does not match pack price.");
+  }
+
+  const organization = await OrganizationModel.findById(orgId)
+    .select("name ownerUserId billingProfile");
+  const owner = organization ? await UserModel.findById(organization.ownerUserId).select("email") : null;
+  const customer = invoiceCustomer(organization, owner?.email ?? "");
+  const activated = await activateOrgConcurrencyPack({
+    orgId,
+    packId,
+    paymentProvider: "razorpay",
+    razorpayOrderId: order.id,
+    razorpayPaymentId: payment.id,
+    amountPaidMinor: payment.amount,
+    currency: payment.currency,
+  });
+  const paidAt = payment.created_at ? new Date(payment.created_at * 1000) : new Date();
+  const invoice = await BillingInvoiceModel.findOneAndUpdate(
+    { razorpayPaymentId: payment.id },
+    {
+      $setOnInsert: {
+        orgId,
+        provider: "razorpay",
+        razorpayOrderId: order.id,
+        razorpayPaymentId: payment.id,
+        invoiceNumber: `VZN-${payment.id.replace(/^pay_/, "").slice(-12).toUpperCase()}`,
+        description: `${pack.name} (${pack.tagline})`,
+        amountDue: order.amount,
+        amountPaid: payment.amount,
+        subtotalMinor: expectedPricing.subtotalMinor,
+        taxRateBps: expectedPricing.taxRateBps,
+        taxMinor: expectedPricing.taxMinor,
+        ...customer,
+        customerGstin: order.notes?.customerGstin || customer.customerGstin,
+        currency: payment.currency.toLowerCase(),
+        periodStart: paidAt,
+        periodEnd: new Date(paidAt.getTime() + 30 * 24 * 60 * 60 * 1_000),
+      },
+      $set: { status: "paid" },
+    },
+    { upsert: true, new: true, runValidators: true },
+  );
+  return { ...activated, invoice };
+}
+
+export async function createConcurrencyOrder(request: AuthenticatedRequest, response: Response) {
+  if (!razorpayConfigured()) throw new HttpError(503, "Razorpay credentials are not configured.");
+  const orgId = activeOrgId(request);
+  const packId = String(request.body.packId ?? "").trim();
+  const pack = findConcurrencyPack(packId);
+  if (!pack) throw new HttpError(400, "Choose a valid concurrency pack.");
+  const pricing = rechargePricing(pack.priceInr, 1);
+  const organization = await OrganizationModel.findById(orgId).select("billingProfile.gstin");
+  const customerGstin = organization?.billingProfile?.gstin ?? "";
+  await ensureCreditWallet(orgId);
+  const order = await razorpayRequest<RazorpayOrder>("/orders", {
+    method: "POST",
+    body: {
+      amount: pricing.totalMinor,
+      currency: "INR",
+      receipt: `cnc_${orgId.slice(-8)}_${Date.now().toString(36)}`.slice(0, 40),
+      notes: {
+        orgId,
+        packId: pack.id,
+        slots: String(pack.slots),
+        kind: "concurrency_purchase",
+        billingCurrency: "INR",
+        subtotalMinor: String(pricing.subtotalMinor),
+        taxRateBps: String(pricing.taxRateBps),
+        taxMinor: String(pricing.taxMinor),
+        ...(customerGstin ? { customerGstin } : {}),
+      },
+    },
+  });
+  response.status(201).json({
+    provider: "razorpay",
+    kind: "order",
+    keyId: env.razorpayKeyId,
+    orderId: order.id,
+    amount: order.amount,
+    currency: order.currency,
+    packId: pack.id,
+    packName: pack.name,
+    slots: pack.slots,
+    ...pricing,
+    name: "Vozon.ai",
+    description: `${pack.name} — +${pack.slots} Parallel Call Slots (+ 18% GST)`,
+    prefill: { name: request.user?.name ?? "", email: request.user?.email ?? "" },
+  });
+}
+
+export async function verifyConcurrencyPayment(request: AuthenticatedRequest, response: Response) {
+  const orgId = activeOrgId(request);
+  const orderId = String(request.body.razorpay_order_id ?? "");
+  const paymentId = String(request.body.razorpay_payment_id ?? "");
+  const signature = String(request.body.razorpay_signature ?? "");
+  if (!orderId || !paymentId || !signature) throw new HttpError(400, "Incomplete Razorpay payment response.");
+  verifyHmac(`${orderId}|${paymentId}`, signature, env.razorpayKeySecret, "Invalid Razorpay payment signature.");
+
+  const [order, payment] = await Promise.all([
+    razorpayRequest<RazorpayOrder>(`/orders/${encodeURIComponent(orderId)}`),
+    razorpayRequest<RazorpayPayment>(`/payments/${encodeURIComponent(paymentId)}`),
+  ]);
+  if (order.notes?.orgId !== orgId) throw new HttpError(403, "This Razorpay order belongs to another organization.");
+  const result = await persistConcurrencyOrderPayment(order, payment);
+  response.json({
+    success: true,
+    packId: result.pack.id,
+    slotsAdded: result.pack.slots,
+    concurrentCallLimit: result.subscription?.concurrentCallLimit ?? result.pack.slots,
+    invoiceId: result.invoice.id,
+  });
+}
+
 export async function createPlanOrder(request: AuthenticatedRequest, response: Response) {
   if (!razorpayConfigured()) throw new HttpError(503, "Razorpay credentials are not configured.");
   const orgId = activeOrgId(request);
@@ -911,6 +1039,7 @@ export async function receiveRazorpayWebhook(request: Request, response: Respons
     });
     if (resolvedOrder.notes?.kind === "credit_topup") await persistOrderPayment(resolvedOrder, payment);
     if (resolvedOrder.notes?.kind === "plan_purchase") await persistPlanOrderPayment(resolvedOrder, payment);
+    if (resolvedOrder.notes?.kind === "concurrency_purchase") await persistConcurrencyOrderPayment(resolvedOrder, payment);
     if (resolvedOrder.notes?.kind === "white_label_partner_invoice") {
       await settleWhiteLabelPartnerOrder(
         resolvedOrder as WhiteLabelPartnerRazorpayOrder,

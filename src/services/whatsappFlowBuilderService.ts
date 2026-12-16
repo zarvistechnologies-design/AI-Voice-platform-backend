@@ -42,6 +42,10 @@ export type WhatsAppFlowNodeDef = {
   footerText?: string;
   listButtonText?: string;
   listSections?: WhatsAppFlowListSectionDef[];
+  dynamicOptionsVar?: string;
+  dynamicOptionIdField?: string;
+  dynamicOptionTitleField?: string;
+  dynamicOptionDescField?: string;
   ctaLabel?: string;
   ctaUrl?: string;
   templateName?: string;
@@ -51,7 +55,7 @@ export type WhatsAppFlowNodeDef = {
   productRetailerIds?: string;
   triggerAdId?: string;
   captureField?: string;
-  validationType?: "none" | "email" | "number" | "phone" | "date" | "regex";
+  validationType?: "none" | "email" | "number" | "phone" | "date" | "regex" | "location";
   validationPattern?: string;
   validationErrorPrompt?: string;
   delayValue?: number;
@@ -70,20 +74,20 @@ export type WhatsAppFlowNodeDef = {
   casePriority?: "low" | "medium" | "high" | "urgent";
   caseStatus?: "open" | "in_progress" | "resolved";
   actionKind?:
-    | "ecommerce_catalog"
-    | "ecommerce_order_lookup"
-    | "ecommerce_cart_recovery"
-    | "ecommerce_cod_confirm"
-    | "razorpay"
-    | "calendar"
-    | "crm"
-    | "slack"
-    | "voice"
-    | "support_case"
-    | "handover"
-    | "tag_contact"
-    | "webhook"
-    | "api_request";
+  | "ecommerce_catalog"
+  | "ecommerce_order_lookup"
+  | "ecommerce_cart_recovery"
+  | "ecommerce_cod_confirm"
+  | "razorpay"
+  | "calendar"
+  | "crm"
+  | "slack"
+  | "voice"
+  | "support_case"
+  | "handover"
+  | "tag_contact"
+  | "webhook"
+  | "api_request";
   ecommerceProvider?: "auto" | "shopify" | "woocommerce" | "custom_ecommerce";
   ecommerceQuery?: string;
   ecommerceLimit?: number;
@@ -272,6 +276,14 @@ export function validateFormInput(
       ? { valid: true, normalized: trimmed, errorMessage: "" }
       : { valid: false, normalized: trimmed, errorMessage: customErr || "Please enter a date like YYYY-MM-DD or DD/MM/YYYY." };
   }
+  if (mode === "location") {
+    const parts = trimmed.split(",").map((p) => Number(p.trim()));
+    const ok = parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])
+      && Math.abs(parts[0]) <= 90 && Math.abs(parts[1]) <= 180;
+    return ok
+      ? { valid: true, normalized: `${parts[0]},${parts[1]}`, errorMessage: "" }
+      : { valid: false, normalized: "", errorMessage: customErr || "Please share your location using WhatsApp's Location attachment." };
+  }
   if (mode === "regex" && node.validationPattern) {
     try {
       const pattern = String(node.validationPattern).slice(0, 120);
@@ -310,6 +322,7 @@ export function extractJsonPathValue(source: unknown, path: string): string {
     cursor = (cursor as Record<string, unknown>)[part];
   }
   if (cursor === null || cursor === undefined) return "";
+  if (Array.isArray(cursor)) return JSON.stringify(cursor).slice(0, 4000);
   if (typeof cursor === "object") return JSON.stringify(cursor).slice(0, 200);
   return String(cursor);
 }
@@ -355,11 +368,11 @@ export async function executeTwoWayApiNode(
     init.body = node.apiBodyTemplate?.trim()
       ? applyWhatsAppFlowVariables(node.apiBodyTemplate, flowCtx, fallback.contactName, fallback.contactPhone, fallback.inboundText)
       : JSON.stringify({
-          phone: fallback.contactPhone,
-          name: fallback.contactName,
-          message: fallback.inboundText,
-          context: flowCtx,
-        });
+        phone: fallback.contactPhone,
+        name: fallback.contactName,
+        message: fallback.inboundText,
+        context: flowCtx,
+      });
   }
 
   let response: globalThis.Response;
@@ -446,13 +459,13 @@ export function buildWhatsAppSendOptionsForMessage(params: {
           language: { code: (node.templateLanguage || "en_US").trim() },
           ...(rawVars.length > 0
             ? {
-                components: [
-                  {
-                    type: "body",
-                    parameters: rawVars.map((text) => ({ type: "text", text })),
-                  },
-                ],
-              }
+              components: [
+                {
+                  type: "body",
+                  parameters: rawVars.map((text) => ({ type: "text", text })),
+                },
+              ],
+            }
             : {}),
         },
       },
@@ -464,24 +477,63 @@ export function buildWhatsAppSendOptionsForMessage(params: {
     };
   }
 
-  if (mode === "list" && Array.isArray(node?.listSections) && node.listSections.length > 0) {
-    const cleanSections: WhatsAppInteractiveListSection[] = node.listSections
-      .slice(0, 10)
-      .map((sec, sIdx) => ({
-        title: (sec.title || `Options ${sIdx + 1}`).slice(0, 24),
-        rows: (sec.rows || [])
-          .slice(0, 10)
-          .filter((r) => String(r.title || "").trim())
-          .map((r, rIdx) => ({
-            id: String(r.id || `row_${sIdx}_${rIdx}`).slice(0, 200),
-            title: String(r.title).trim().slice(0, 24),
-            ...(r.description ? { description: String(r.description).trim().slice(0, 72) } : {}),
-          })),
-      }))
-      .filter((sec) => sec.rows.length > 0);
+  if (mode === "list") {
+    const dynamicVar = String(node?.dynamicOptionsVar || "").trim();
+    let dynamicRows: Array<{ id: string; title: string; description?: string }> = [];
+    if (dynamicVar && params.flowCtx[dynamicVar]) {
+      try {
+        const parsed = JSON.parse(params.flowCtx[dynamicVar]);
+        if (Array.isArray(parsed)) {
+          const idKey = String(node?.dynamicOptionIdField || "").trim();
+          const titleKey = String(node?.dynamicOptionTitleField || "").trim();
+          const descKey = String(node?.dynamicOptionDescField || "").trim();
+          dynamicRows = parsed
+            .slice(0, 10)
+            .map((item, idx) => {
+              if (typeof item === "string" || typeof item === "number") {
+                const text = String(item).trim();
+                return text ? { id: text.slice(0, 200), title: text.slice(0, 24) } : null;
+              }
+              if (!item || typeof item !== "object") return null;
+              const rec = item as Record<string, unknown>;
+              const rawTitle = (titleKey ? rec[titleKey] : undefined) ?? rec.title ?? rec.name ?? rec.product_name ?? rec.label ?? rec.id;
+              const title = String(rawTitle ?? "").trim().slice(0, 24);
+              if (!title) return null;
+              const rawId = (idKey ? rec[idKey] : undefined) ?? rec.id ?? rec.product_id ?? rec.value ?? `dyn_${idx}`;
+              const rawDesc = (descKey ? rec[descKey] : undefined) ?? rec.description ?? rec.pack_size ?? "";
+              const desc = String(rawDesc ?? "").trim().slice(0, 72);
+              return {
+                id: String(rawId).trim().slice(0, 200) || `dyn_${idx}`,
+                title,
+                ...(desc ? { description: desc } : {}),
+              };
+            })
+            .filter((row): row is { id: string; title: string; description?: string } => Boolean(row));
+        }
+      } catch {
+        // Fallback to static listSections if dynamic variable is not valid JSON array.
+      }
+    }
+
+    const cleanSections: WhatsAppInteractiveListSection[] = dynamicRows.length > 0
+      ? [{ title: String(node?.title || "Options").trim().slice(0, 24) || "Options", rows: dynamicRows }]
+      : (Array.isArray(node?.listSections) ? node.listSections : [])
+        .slice(0, 10)
+        .map((sec, sIdx) => ({
+          title: (sec.title || `Options ${sIdx + 1}`).slice(0, 24),
+          rows: (sec.rows || [])
+            .slice(0, 10)
+            .filter((r) => String(r.title || "").trim())
+            .map((r, rIdx) => ({
+              id: String(r.id || `row_${sIdx}_${rIdx}`).slice(0, 200),
+              title: String(r.title).trim().slice(0, 24),
+              ...(r.description ? { description: String(r.description).trim().slice(0, 72) } : {}),
+            })),
+        }))
+        .filter((sec) => sec.rows.length > 0);
 
     if (cleanSections.length > 0) {
-      const buttonLabel = String(node.listButtonText || "View Options").trim().slice(0, 20) || "View Options";
+      const buttonLabel = String(node?.listButtonText || "View Options").trim().slice(0, 20) || "View Options";
       return {
         sendOptions: {
           type: "interactive",
@@ -1653,12 +1705,12 @@ export async function simulateWhatsAppFlowStep(
         const outgoing = edges.filter((edge) => edge.from === currentNode?.id);
         const matchedEdge = fieldValue
           ? outgoing.find((edge) => {
-              const values = String(edge.matchKeywords || edge.caseLabel || "")
-                .split(",")
-                .map((v) => v.toLowerCase().replace(/_/g, " ").trim())
-                .filter((v) => v && v !== "default" && v !== "else");
-              return values.some((v) => fieldValue === v || fieldValue.includes(v));
-            })
+            const values = String(edge.matchKeywords || edge.caseLabel || "")
+              .split(",")
+              .map((v) => v.toLowerCase().replace(/_/g, " ").trim())
+              .filter((v) => v && v !== "default" && v !== "else");
+            return values.some((v) => fieldValue === v || fieldValue.includes(v));
+          })
           : undefined;
         const fallbackEdge = outgoing.find((edge) => {
           const v = String(edge.matchKeywords || edge.caseLabel || "").toLowerCase().trim();

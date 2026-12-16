@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { startSession, type HydratedDocument } from "mongoose";
 
 import { Types } from "mongoose";
@@ -19,7 +20,10 @@ import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js
 import { HttpError } from "../utils/httpError.js";
 import { RECHARGE_GST_RATE_BPS } from "../utils/rechargePricing.js";
 import {
+  CONCURRENCY_SLOT_PRICE_INR,
+  DEFAULT_FREE_CONCURRENCY,
   callingPlans,
+  findConcurrencyPack,
   findPurchasablePlan,
   whatsappPlans,
   type BillingMode,
@@ -49,6 +53,15 @@ function roundedCredits(value: number) {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
 
+export function inrToWalletAmount(amountInr: number, walletCurrencyValue: unknown) {
+  const inrPerUsd = Number.isFinite(env.costRates.inrPerUsd) && env.costRates.inrPerUsd > 0
+    ? env.costRates.inrPerUsd
+    : 96.5;
+  return String(walletCurrencyValue ?? "").toUpperCase() === "INR"
+    ? roundedCredits(amountInr)
+    : roundedCredits(amountInr / inrPerUsd);
+}
+
 export function callChargeAdjustment(targetCharge: number, ledgerAmounts: number[]) {
   const netCharged = roundedCredits(Math.max(
     0,
@@ -76,7 +89,15 @@ export const creditBillingSettings = {
 export async function ensureBillingSubscription(orgId: string) {
   return BillingSubscriptionModel.findOneAndUpdate(
     { orgId },
-    { $setOnInsert: { orgId, plan: "free", status: "active", provider: "internal" } },
+    {
+      $setOnInsert: {
+        orgId,
+        plan: "free",
+        status: "active",
+        provider: "internal",
+        concurrentCallLimit: DEFAULT_FREE_CONCURRENCY,
+      },
+    },
     { new: true, upsert: true, runValidators: true },
   );
 }
@@ -1427,8 +1448,19 @@ export async function activateOrgPlanOrCallPack(input: {
         }
       }
 
+      let creditedWalletAmount = 0;
       if (plan.kind === "calling") {
+        const existingSub = await BillingSubscriptionModel.findOne({ orgId: input.orgId })
+          .select("concurrentCallLimit")
+          .session(session);
+        const existingWallet = await CreditWalletModel.findOne({ orgId: input.orgId })
+          .select("currency")
+          .session(session);
         const callsToAdd = plan.includedCalls ?? 0;
+        const includedConcurrency = Math.max(DEFAULT_FREE_CONCURRENCY, plan.includedConcurrency ?? 0);
+        creditedWalletAmount = plan.priceInr > 0
+          ? inrToWalletAmount(plan.priceInr, existingWallet?.currency ?? "USD")
+          : 0;
         const subUpdate: Record<string, unknown> = {
           plan: plan.id,
           billingMode: "per_call",
@@ -1437,6 +1469,12 @@ export async function activateOrgPlanOrCallPack(input: {
           dailyCallLimit: plan.dailyCallLimit ?? null,
           currentPeriodStart: now,
           currentPeriodEnd: periodEnd,
+          concurrentCallLimit: Math.max(
+            DEFAULT_FREE_CONCURRENCY,
+            Number(existingSub?.concurrentCallLimit ?? 0),
+            includedConcurrency,
+          ),
+          concurrencyPeriodEnd: periodEnd,
           ...(input.assignedByAdmin !== undefined ? { assignedByAdmin: input.assignedByAdmin } : {}),
         };
         subscriptionDoc = await BillingSubscriptionModel.findOneAndUpdate(
@@ -1447,10 +1485,20 @@ export async function activateOrgPlanOrCallPack(input: {
         walletDoc = await CreditWalletModel.findOneAndUpdate(
           { orgId: input.orgId },
           {
-            ...(callsToAdd > 0 ? { $inc: { remainingCalls: callsToAdd, totalPurchasedCalls: callsToAdd } } : {}),
+            ...(callsToAdd > 0 || creditedWalletAmount > 0
+              ? {
+                $inc: {
+                  ...(callsToAdd > 0 ? { remainingCalls: callsToAdd, totalPurchasedCalls: callsToAdd } : {}),
+                  ...(creditedWalletAmount > 0
+                    ? { balanceCredits: creditedWalletAmount, lifetimePurchasedCredits: creditedWalletAmount }
+                    : {}),
+                },
+              }
+              : {}),
             $set: {
               paymentProvider: input.paymentProvider ?? "razorpay",
               lastPaymentStatus: "success",
+              ...(creditedWalletAmount > 0 ? { lastPaymentAmountCredits: creditedWalletAmount } : {}),
               lastPaymentAt: now,
               lastCheckedAt: now,
             },
@@ -1489,12 +1537,12 @@ export async function activateOrgPlanOrCallPack(input: {
         orgId: input.orgId,
         type: "topup",
         category: "plan",
-        amountCredits: 0,
-        currency: (input.currency || walletDoc.currency || "INR").toUpperCase(),
+        amountCredits: creditedWalletAmount,
+        currency: walletDoc.currency,
         description: plan.kind === "calling"
           ? plan.includedCalls
-            ? `Activated ${plan.name} (+${plan.includedCalls.toLocaleString("en-IN")} connected calls)`
-            : `Activated ${plan.name} (up to ${plan.dailyCallLimit} calls/day)`
+            ? `Activated ${plan.name} (+${plan.includedCalls.toLocaleString("en-IN")} connected calls · +₹${plan.priceInr.toLocaleString("en-IN")} wallet credits)`
+            : `Activated ${plan.name} (up to ${plan.dailyCallLimit} calls/day · +₹${plan.priceInr.toLocaleString("en-IN")} wallet credits)`
           : `Activated ${plan.name} (monthly WhatsApp plan)`,
         ...(input.razorpayOrderId ? { razorpayOrderId: input.razorpayOrderId } : {}),
         ...(input.razorpayPaymentId ? { razorpayPaymentId: input.razorpayPaymentId } : {}),
@@ -1524,6 +1572,257 @@ export async function activateOrgPlanOrCallPack(input: {
   }
 
   return { transaction, subscription: subscriptionDoc, wallet: walletDoc, plan };
+}
+
+export async function activateOrgConcurrencyPack(input: {
+  orgId: string;
+  packId: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  idempotencyKey?: string;
+  amountPaidMinor?: number;
+  currency?: string;
+  paymentProvider?: "razorpay" | "stripe" | "internal";
+}) {
+  const pack = findConcurrencyPack(input.packId);
+  if (!pack) throw new HttpError(400, "Unknown concurrency pack selected.");
+  await ensureBillingSubscription(input.orgId);
+  await ensureCreditWallet(input.orgId);
+
+  const claimKey = input.idempotencyKey
+    ? `conc-internal:${input.idempotencyKey}`
+    : input.razorpayPaymentId
+      ? `conc-rzp:${input.razorpayPaymentId}`
+      : input.razorpayOrderId
+        ? `conc-rzp-order:${input.razorpayOrderId}`
+        : "";
+
+  const now = new Date();
+  const periodEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1_000);
+  const session = await startSession();
+  let transaction: HydratedDocument<BillingTransaction> | null = null;
+  let subscriptionDoc = null;
+  let walletDoc = null;
+
+  try {
+    await session.withTransaction(async () => {
+      transaction = null;
+      if (claimKey) {
+        const existing = await BillingTransactionModel.findOne({
+          $or: [
+            { paymentClaimKey: claimKey },
+            ...(input.razorpayPaymentId ? [{ razorpayPaymentId: input.razorpayPaymentId }] : []),
+          ],
+        }).select("+paymentClaimKey").session(session);
+        if (existing) {
+          transaction = existing;
+          subscriptionDoc = await BillingSubscriptionModel.findOne({ orgId: input.orgId }).session(session);
+          walletDoc = await CreditWalletModel.findOne({ orgId: input.orgId }).session(session);
+          return;
+        }
+      }
+
+      const existingSub = await BillingSubscriptionModel.findOne({ orgId: input.orgId }).session(session);
+      const baseSlots =
+        typeof existingSub?.concurrentCallLimit === "number" && existingSub.concurrentCallLimit >= 0
+          ? existingSub.concurrentCallLimit
+          : DEFAULT_FREE_CONCURRENCY;
+      const nextLimit = baseSlots + pack.slots;
+
+      subscriptionDoc = await BillingSubscriptionModel.findOneAndUpdate(
+        { orgId: input.orgId },
+        {
+          $set: {
+            concurrentCallLimit: nextLimit,
+            concurrencyPeriodEnd: periodEnd,
+            status: existingSub?.status || "active",
+            provider: input.paymentProvider ?? "razorpay",
+          },
+        },
+        { new: true, upsert: true, runValidators: true, session },
+      );
+
+      walletDoc = await CreditWalletModel.findOneAndUpdate(
+        { orgId: input.orgId },
+        {
+          $set: {
+            paymentProvider: input.paymentProvider ?? "razorpay",
+            lastPaymentStatus: "success",
+            lastPaymentAt: now,
+            lastCheckedAt: now,
+          },
+        },
+        { new: true, runValidators: true, session },
+      );
+
+      if (!walletDoc) throw new Error("Wallet disappeared during concurrency pack activation.");
+      [transaction] = await BillingTransactionModel.create([{
+        orgId: input.orgId,
+        type: "topup",
+        category: "concurrency",
+        amountCredits: 0,
+        currency: (input.currency || walletDoc.currency || "INR").toUpperCase(),
+        description: `Added +${pack.slots} concurrent call slot${pack.slots === 1 ? "" : "s"} (${pack.name}, total ${nextLimit} slots)`,
+        ...(input.razorpayOrderId ? { razorpayOrderId: input.razorpayOrderId } : {}),
+        ...(input.razorpayPaymentId ? { razorpayPaymentId: input.razorpayPaymentId } : {}),
+        ...(claimKey ? { paymentClaimKey: claimKey } : {}),
+        balanceAfterCredits: walletDoc.balanceCredits,
+        metadata: {
+          kind: "concurrency_purchase",
+          packId: pack.id,
+          slotsAdded: pack.slots,
+          concurrentCallLimitAfter: nextLimit,
+          amountPaidMinor: input.amountPaidMinor ?? Math.round(pack.totalPayableInr * 100),
+        },
+      }], { session });
+    }, {
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+    });
+  } catch (error) {
+    if (!claimKey || !isDuplicateKeyError(error)) throw error;
+    transaction = await BillingTransactionModel.findOne({ paymentClaimKey: claimKey }).select("+paymentClaimKey");
+    subscriptionDoc = await BillingSubscriptionModel.findOne({ orgId: input.orgId });
+    walletDoc = await CreditWalletModel.findOne({ orgId: input.orgId });
+  } finally {
+    await session.endSession();
+  }
+
+  return { transaction, subscription: subscriptionDoc, wallet: walletDoc, pack };
+}
+
+export async function purchaseConcurrencyFromWallet(input: {
+  orgId: string;
+  additionalSlots: number;
+  idempotencyKey?: string;
+}) {
+  const additionalSlots = Math.floor(Number(input.additionalSlots));
+  if (!Number.isFinite(additionalSlots) || additionalSlots < 1 || additionalSlots > 500) {
+    throw new HttpError(400, "Choose between 1 and 500 additional concurrency slots.");
+  }
+
+  await ensureBillingSubscription(input.orgId);
+  const initialWallet = await ensureCreditWallet(input.orgId);
+
+  const totalCostInr = roundedCredits(additionalSlots * CONCURRENCY_SLOT_PRICE_INR);
+  const deductionKey = input.idempotencyKey
+    ? `conc-wallet:${input.orgId}:${input.idempotencyKey}`
+    : "";
+  const now = new Date();
+  const periodEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1_000);
+  const session = await startSession();
+  let transaction: HydratedDocument<BillingTransaction> | null = null;
+  let subscriptionDoc = null;
+  let walletDoc = initialWallet;
+  let previousLimit = DEFAULT_FREE_CONCURRENCY;
+  let nextLimit = DEFAULT_FREE_CONCURRENCY + additionalSlots;
+
+  try {
+    await session.withTransaction(async () => {
+      transaction = null;
+      if (deductionKey) {
+        const existing = await BillingTransactionModel.findOne({ deductionKey })
+          .select("+deductionKey")
+          .session(session);
+        if (existing) {
+          transaction = existing;
+          subscriptionDoc = await BillingSubscriptionModel.findOne({ orgId: input.orgId }).session(session);
+          const currentWallet = await CreditWalletModel.findOne({ orgId: input.orgId }).session(session);
+          if (currentWallet) walletDoc = currentWallet;
+          const meta = (existing.metadata ?? {}) as Record<string, unknown>;
+          previousLimit = Number(meta.concurrentCallLimitBefore ?? DEFAULT_FREE_CONCURRENCY);
+          nextLimit = Number(
+            meta.concurrentCallLimitAfter
+              ?? subscriptionDoc?.concurrentCallLimit
+              ?? (previousLimit + additionalSlots),
+          );
+          return;
+        }
+      }
+
+      const currentWallet = await CreditWalletModel.findOne({ orgId: input.orgId }).session(session);
+      if (!currentWallet) throw new Error("Credit wallet disappeared during concurrency purchase.");
+      const amountInWalletCurrency = inrToWalletAmount(totalCostInr, currentWallet.currency);
+
+      const debited = await CreditWalletModel.findOneAndUpdate(
+        { orgId: input.orgId, balanceCredits: { $gte: amountInWalletCurrency } },
+        { $inc: { balanceCredits: -amountInWalletCurrency }, $set: { lastCheckedAt: now } },
+        { new: true, runValidators: true, session },
+      );
+      if (!debited) {
+        const inrPerUsd = Number.isFinite(env.costRates.inrPerUsd) && env.costRates.inrPerUsd > 0
+          ? env.costRates.inrPerUsd
+          : 96.5;
+        const availableInr = currentWallet.currency === "INR"
+          ? currentWallet.balanceCredits
+          : currentWallet.balanceCredits * inrPerUsd;
+        throw new HttpError(
+          402,
+          `Insufficient prepaid wallet balance to add +${additionalSlots} concurrency slot${additionalSlots === 1 ? "" : "s"}. Required: ₹${totalCostInr.toLocaleString("en-IN")}, Available: ₹${Math.max(0, availableInr).toFixed(2)}. Recharge your wallet in Billing first.`,
+        );
+      }
+      walletDoc = debited;
+
+      const existingSub = await BillingSubscriptionModel.findOne({ orgId: input.orgId }).session(session);
+      previousLimit =
+        typeof existingSub?.concurrentCallLimit === "number" && existingSub.concurrentCallLimit >= 0
+          ? Math.floor(existingSub.concurrentCallLimit)
+          : DEFAULT_FREE_CONCURRENCY;
+      nextLimit = previousLimit + additionalSlots;
+
+      subscriptionDoc = await BillingSubscriptionModel.findOneAndUpdate(
+        { orgId: input.orgId },
+        {
+          $set: {
+            concurrentCallLimit: nextLimit,
+            concurrencyPeriodEnd: periodEnd,
+            status: existingSub?.status || "active",
+          },
+        },
+        { new: true, upsert: true, runValidators: true, session },
+      );
+
+      [transaction] = await BillingTransactionModel.create([{
+        orgId: input.orgId,
+        type: "deduction",
+        category: "concurrency",
+        amountCredits: -amountInWalletCurrency,
+        currency: debited.currency,
+        ...(deductionKey ? { deductionKey } : {}),
+        description: `Added +${additionalSlots} concurrent call slot${additionalSlots === 1 ? "" : "s"} (${previousLimit} -> ${nextLimit} total · ₹${totalCostInr.toLocaleString("en-IN")})`,
+        balanceAfterCredits: debited.balanceCredits,
+        metadata: {
+          kind: "concurrency_wallet_purchase",
+          slotsAdded: additionalSlots,
+          pricePerSlotInr: CONCURRENCY_SLOT_PRICE_INR,
+          totalCostInr,
+          concurrentCallLimitBefore: previousLimit,
+          concurrentCallLimitAfter: nextLimit,
+        },
+      }], { session });
+    }, {
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+    });
+  } catch (error) {
+    if (!deductionKey || !isDuplicateKeyError(error)) throw error;
+    transaction = await BillingTransactionModel.findOne({ deductionKey }).select("+deductionKey");
+    subscriptionDoc = await BillingSubscriptionModel.findOne({ orgId: input.orgId });
+    const currentWallet = await CreditWalletModel.findOne({ orgId: input.orgId });
+    if (currentWallet) walletDoc = currentWallet;
+  } finally {
+    await session.endSession();
+  }
+
+  return {
+    transaction,
+    subscription: subscriptionDoc,
+    wallet: walletDoc,
+    slotsAdded: additionalSlots,
+    previousLimit,
+    concurrentCallLimit: subscriptionDoc?.concurrentCallLimit ?? nextLimit,
+    costInr: totalCostInr,
+  };
 }
 
 export async function deductWalletForPhoneNumber(input: {
@@ -1655,6 +1954,7 @@ export async function adminUpdateOrgBilling(input: {
   billingMode?: BillingMode;
   plan?: CallingPlanId;
   dailyCallLimit?: number | null;
+  concurrentCallLimit?: number | null;
   customPerMinuteInr?: number | null;
   whatsappPlan?: "" | WhatsAppPlanId;
   whatsappPlanStatus?: "inactive" | "active" | "cancelled";
@@ -1663,6 +1963,7 @@ export async function adminUpdateOrgBilling(input: {
   adminNotes?: string;
   callsMode?: "none" | "add" | "set";
   callsAmount?: number;
+  creditPlanAmountToWallet?: boolean;
 }) {
   await ensureBillingSubscription(input.orgId);
   await ensureCreditWallet(input.orgId);
@@ -1674,8 +1975,27 @@ export async function adminUpdateOrgBilling(input: {
     if (input.dailyCallLimit === undefined) {
       subUpdate.dailyCallLimit = callingPlans[input.plan]?.dailyCallLimit ?? null;
     }
+    const incConcurrency = Math.max(
+      DEFAULT_FREE_CONCURRENCY,
+      callingPlans[input.plan]?.includedConcurrency ?? 0,
+    );
+    if (input.concurrentCallLimit === undefined) {
+      const existingSub = await BillingSubscriptionModel.findOne({ orgId: input.orgId })
+        .select("concurrentCallLimit")
+        .lean();
+      subUpdate.concurrentCallLimit = Math.max(
+        Number(existingSub?.concurrentCallLimit ?? DEFAULT_FREE_CONCURRENCY),
+        incConcurrency,
+      );
+    }
   }
   if (input.dailyCallLimit !== undefined) subUpdate.dailyCallLimit = input.dailyCallLimit;
+  if (input.concurrentCallLimit !== undefined) {
+    subUpdate.concurrentCallLimit =
+      input.concurrentCallLimit === null
+        ? DEFAULT_FREE_CONCURRENCY
+        : Math.max(0, Math.floor(Number(input.concurrentCallLimit)));
+  }
   if (input.customPerMinuteInr !== undefined) subUpdate.customPerMinuteInr = input.customPerMinuteInr;
   if (input.whatsappPlan !== undefined) {
     subUpdate.whatsappPlan = input.whatsappPlan;
@@ -1708,6 +2028,23 @@ export async function adminUpdateOrgBilling(input: {
   );
 
   let wallet = await CreditWalletModel.findOne({ orgId: input.orgId });
+  if (input.creditPlanAmountToWallet && input.plan) {
+    const planDef = callingPlans[input.plan];
+    if (planDef && planDef.priceInr > 0) {
+      const amountCredits = inrToWalletAmount(planDef.priceInr, wallet?.currency ?? "USD");
+      if (amountCredits > 0) {
+        await recordCreditTopUp({
+          orgId: input.orgId,
+          amountCredits,
+          category: "adjustment",
+          paymentProvider: "internal",
+          idempotencyKey: `admin-plan-credit:${input.orgId}:${planDef.id}:${randomBytes(12).toString("hex")}`,
+          description: `Admin allotted ${planDef.name} (+₹${planDef.priceInr.toLocaleString("en-IN")} wallet credits)`,
+        });
+        wallet = await CreditWalletModel.findOne({ orgId: input.orgId });
+      }
+    }
+  }
   if (input.callsMode && input.callsMode !== "none" && Number.isFinite(input.callsAmount)) {
     const callsAmount = Math.max(0, Math.floor(Number(input.callsAmount)));
     if (input.callsMode === "set") {

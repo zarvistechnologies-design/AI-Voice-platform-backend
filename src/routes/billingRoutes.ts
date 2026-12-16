@@ -4,17 +4,20 @@ import type { NextFunction, Response } from "express";
 
 import {
   billingSummary,
+  buyConcurrencyFromWallet,
   listBillingTransactions,
   saveAutoReload,
   saveBillingProfile,
 } from "../controllers/billingController.js";
 import {
   cancelEnterpriseSubscription,
+  createConcurrencyOrder,
   createEnterpriseSubscription,
   createPlanOrder,
   createRazorpayTopUp,
   downloadBillingInvoice,
   listRazorpayInvoices,
+  verifyConcurrencyPayment,
   verifyEnterpriseSubscription,
   verifyPlanPayment,
   verifyRazorpayPayment,
@@ -62,6 +65,9 @@ billingRouter.post("/top-up", requireRole("owner", "admin", "billing"), requireP
 billingRouter.post("/razorpay/verify", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(verifyRazorpayPayment));
 billingRouter.post("/plans/order", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(createPlanOrder));
 billingRouter.post("/plans/verify", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(verifyPlanPayment));
+billingRouter.post("/concurrency/order", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(createConcurrencyOrder));
+billingRouter.post("/concurrency/verify", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(verifyConcurrencyPayment));
+billingRouter.post("/concurrency/purchase-wallet", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(buyConcurrencyFromWallet));
 billingRouter.post("/checkout", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(createEnterpriseSubscription));
 billingRouter.post("/razorpay/subscription/verify", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(verifyEnterpriseSubscription));
 billingRouter.post("/razorpay/subscription/cancel", requireRole("owner", "admin", "billing"), requirePlatformDirectBilling, asyncHandler(cancelEnterpriseSubscription));

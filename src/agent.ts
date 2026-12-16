@@ -42,6 +42,7 @@ import { CampaignLeadModel } from "./models/CampaignLead.js";
 import { PhoneNumberModel } from "./models/PhoneNumber.js";
 import { VoiceAgentModel } from "./models/VoiceAgent.js";
 import { executeWebhookTool, interpolateWebhookUrl, objectArgs } from "./services/agentToolService.js";
+import { assertCallCapacity } from "./services/billingService.js";
 import { customerAcceptedWhatsAppDetailsOffer, customerExplicitlyRequestedWhatsAppDetails } from "./services/automationDecisionService.js";
 import {
   appointmentToolFailureMessage,
@@ -610,6 +611,7 @@ async function refreshRuntimeAgentConfiguration(runtime: AgentRuntime) {
     if (!activeInboundNumber) {
       throw new Error("The inbound phone route is no longer active for this agent.");
     }
+    await assertCallCapacity(runtime.ownerId);
   }
 
   const latest = JSON.parse(runtimeMetadataForAgent(agent, runtime.callId, {

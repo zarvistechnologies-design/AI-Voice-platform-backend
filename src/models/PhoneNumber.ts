@@ -60,6 +60,15 @@ const phoneNumberSchema = new Schema(
     },
     monthlyFee: { type: Number, min: 0, default: 0 },
     currency: { type: String, trim: true, default: "INR" },
+    billingStatus: {
+      type: String,
+      enum: ["active", "grace_period"],
+      default: "active",
+      index: true,
+    },
+    lastBilledAt: { type: Date, default: null },
+    nextBillingAt: { type: Date, default: null, index: true },
+    graceEndsAt: { type: Date, default: null, index: true },
     status: {
       type: String,
       enum: ["Ready", "Pending", "Needs setup"],

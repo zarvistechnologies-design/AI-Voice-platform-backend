@@ -28,8 +28,26 @@ export type CallingPlanDefinition = {
   dailyCallMin: number | null;
   dailyCallLimit: number | null;
   includedCalls: number | null;
+  includedConcurrency: number | null;
   unlimitedMessaging: boolean;
   inboundAndOutboundShared: boolean;
+  features: string[];
+};
+
+export type ConcurrencyPackId = "conc_1" | "conc_3" | "conc_5" | "conc_10";
+
+export type ConcurrencyPackDefinition = {
+  id: ConcurrencyPackId;
+  kind: "concurrency";
+  name: string;
+  tagline: string;
+  badge?: string;
+  slots: number;
+  priceInr: number;
+  gstInr: number;
+  totalPayableInr: number;
+  gstRateBps: number;
+  billingCycle: "monthly";
   features: string[];
 };
 
@@ -63,6 +81,9 @@ function withGst(priceInr: number) {
   };
 }
 
+export const DEFAULT_FREE_CONCURRENCY = 3;
+export const CONCURRENCY_SLOT_PRICE_INR = 500;
+
 export const callingPlans: Record<CallingPlanId, CallingPlanDefinition> = {
   free: {
     id: "free",
@@ -74,11 +95,13 @@ export const callingPlans: Record<CallingPlanId, CallingPlanDefinition> = {
     dailyCallMin: null,
     dailyCallLimit: null,
     includedCalls: null,
+    includedConcurrency: DEFAULT_FREE_CONCURRENCY,
     unlimitedMessaging: true,
     inboundAndOutboundShared: true,
     features: [
       "Prepaid wallet credits",
       "Pay per minute / usage",
+      "3 concurrent call slots included free",
       "Inbound & outbound calling",
     ],
   },
@@ -92,10 +115,12 @@ export const callingPlans: Record<CallingPlanId, CallingPlanDefinition> = {
     dailyCallMin: 20,
     dailyCallLimit: 50,
     includedCalls: null,
+    includedConcurrency: DEFAULT_FREE_CONCURRENCY,
     unlimitedMessaging: true,
     inboundAndOutboundShared: true,
     features: [
       "Up to 50 connected calls / day (resets daily)",
+      "3 concurrent call slots included (free default)",
       "Inbound + outbound calls share daily ceiling",
       "Unlimited messaging included",
       "Monthly subscription",
@@ -111,10 +136,12 @@ export const callingPlans: Record<CallingPlanId, CallingPlanDefinition> = {
     dailyCallMin: 51,
     dailyCallLimit: 100,
     includedCalls: null,
+    includedConcurrency: 5,
     unlimitedMessaging: true,
     inboundAndOutboundShared: true,
     features: [
       "Up to 100 connected calls / day (resets daily)",
+      "5 concurrent call slots included",
       "Inbound + outbound calls share daily ceiling",
       "Unlimited messaging included",
       "Monthly subscription",
@@ -131,10 +158,12 @@ export const callingPlans: Record<CallingPlanId, CallingPlanDefinition> = {
     dailyCallMin: 101,
     dailyCallLimit: 200,
     includedCalls: null,
+    includedConcurrency: 10,
     unlimitedMessaging: true,
     inboundAndOutboundShared: true,
     features: [
       "Up to 200 connected calls / day (resets daily)",
+      "10 concurrent call slots included",
       "Inbound + outbound calls share daily ceiling",
       "Unlimited messaging included",
       "Monthly subscription",
@@ -151,10 +180,12 @@ export const callingPlans: Record<CallingPlanId, CallingPlanDefinition> = {
     dailyCallMin: null,
     dailyCallLimit: null,
     includedCalls: 1_500,
+    includedConcurrency: 3,
     unlimitedMessaging: true,
     inboundAndOutboundShared: true,
     features: [
       "1,500 connected calls included (₹4 / connected call)",
+      "3 concurrent call slots included",
       "Unanswered / failed calls are not deducted",
       "Inbound + outbound calls supported",
       "Recharge anytime when calls exhaust",
@@ -170,6 +201,7 @@ export const callingPlans: Record<CallingPlanId, CallingPlanDefinition> = {
     dailyCallMin: 201,
     dailyCallLimit: null,
     includedCalls: null,
+    includedConcurrency: null,
     unlimitedMessaging: true,
     inboundAndOutboundShared: true,
     features: [
@@ -277,6 +309,77 @@ export function findPurchasablePlan(planId: string): CallingPlanDefinition | Wha
 
 export function isCallingPlanId(value: string): value is CallingPlanId {
   return value in callingPlans;
+}
+
+export const concurrencyPacks: Record<ConcurrencyPackId, ConcurrencyPackDefinition> = {
+  conc_1: {
+    id: "conc_1",
+    kind: "concurrency",
+    name: "+1 Concurrent Call Slot",
+    tagline: "Add 1 simultaneous inbound/outbound call channel.",
+    slots: 1,
+    ...withGst(500),
+    billingCycle: "monthly",
+    features: [
+      "+1 live simultaneous call channel",
+      "Works for inbound, outbound & campaigns",
+      "Instant activation via Razorpay",
+    ],
+  },
+  conc_3: {
+    id: "conc_3",
+    kind: "concurrency",
+    name: "+3 Concurrent Call Slots",
+    tagline: "Scale parallel calling for active sales/support teams.",
+    badge: "Popular",
+    slots: 3,
+    ...withGst(1_350),
+    billingCycle: "monthly",
+    features: [
+      "+3 live simultaneous call channels",
+      "10% volume discount vs single slot",
+      "Instant activation via Razorpay",
+    ],
+  },
+  conc_5: {
+    id: "conc_5",
+    kind: "concurrency",
+    name: "+5 Concurrent Call Slots",
+    tagline: "Run high-volume outbound campaigns without queueing.",
+    slots: 5,
+    ...withGst(2_000),
+    billingCycle: "monthly",
+    features: [
+      "+5 live simultaneous call channels",
+      "20% volume discount vs single slot",
+      "Instant activation via Razorpay",
+    ],
+  },
+  conc_10: {
+    id: "conc_10",
+    kind: "concurrency",
+    name: "+10 Concurrent Call Slots",
+    tagline: "Dedicated high-concurrency capacity for enterprise dialing.",
+    slots: 10,
+    ...withGst(3_500),
+    billingCycle: "monthly",
+    features: [
+      "+10 live simultaneous call channels",
+      "30% volume discount vs single slot",
+      "Instant activation via Razorpay",
+    ],
+  },
+};
+
+export const publicConcurrencyPacks: ConcurrencyPackDefinition[] = [
+  concurrencyPacks.conc_1,
+  concurrencyPacks.conc_3,
+  concurrencyPacks.conc_5,
+  concurrencyPacks.conc_10,
+];
+
+export function findConcurrencyPack(packId: string): ConcurrencyPackDefinition | null {
+  return packId in concurrencyPacks ? concurrencyPacks[packId as ConcurrencyPackId] : null;
 }
 
 export function isWhatsAppPlanId(value: string): value is WhatsAppPlanId {

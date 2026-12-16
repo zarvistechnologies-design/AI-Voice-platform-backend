@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { isPublicHttpsWebhook, normalizeAutomationGraph, validateAutomation, type AutomationGraph } from "../src/services/automationDefinitionService.js";
+import { extractCallAutomationContext } from "../src/services/automationRuntimeService.js";
 import { AutomationModel } from "../src/models/Automation.js";
 import { simulateAutomation } from "../src/services/automationSimulationService.js";
 
@@ -87,4 +88,41 @@ test("webhook configuration rejects local and non-HTTPS targets", () => {
   assert.equal(isPublicHttpsWebhook("http://hooks.example.com/workflow"), false);
   assert.equal(isPublicHttpsWebhook("https://127.0.0.1/workflow"), false);
   assert.equal(isPublicHttpsWebhook("https://service.local/workflow"), false);
+});
+
+test("call_completed trigger validates direction, filters, and consent", async () => {
+  const validCallCompleted: AutomationGraph = {
+    ...graph,
+    nodes: [
+      { id: "start", type: "trigger", title: "Start", x: 0, y: 0, config: { event: "call_completed", callDirection: "all", agentId: "all", phoneNumberId: "all", campaignId: "all", consentConfirmed: "true" } },
+      ...graph.nodes.slice(1),
+    ],
+  };
+  assert.deepEqual(await validateAutomation("workspace", validCallCompleted), []);
+
+  const missingConsent: AutomationGraph = {
+    ...graph,
+    nodes: [
+      { id: "start", type: "trigger", title: "Start", x: 0, y: 0, config: { event: "call_completed", callDirection: "invalid" } },
+      ...graph.nodes.slice(1),
+    ],
+  };
+  const issues = await validateAutomation("workspace", missingConsent);
+  assert.ok(issues.some((issue) => issue.message.includes("All calls, Inbound only, or Outbound")));
+  assert.ok(issues.some((issue) => issue.message.includes("consentConfirmed") || issue.message.includes("Confirm that callers")));
+});
+
+test("extractCallAutomationContext builds outcome and transcript summary", () => {
+  const ctx = extractCallAutomationContext({
+    _id: "call_123",
+    status: "completed",
+    transcript: [
+      { role: "assistant", text: "Hello, how can I help?" },
+      { role: "user", text: "Please send office location on WhatsApp." },
+    ],
+    structuredOutput: { summary: "Caller asked for location on WhatsApp." },
+  });
+  assert.equal(ctx.callId, "call_123");
+  assert.ok(ctx.callSummary?.includes("Caller asked for location on WhatsApp."));
+  assert.ok(ctx.callSummary?.includes("Customer: Please send office location on WhatsApp."));
 });

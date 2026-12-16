@@ -58,8 +58,8 @@ export function customerExplicitlyRequestedWhatsAppDetails(callSummary: string) 
   if (declined) return false;
 
   const mentionsWhatsApp = /whats\s*app|व्हाट्स\s*ऐप|व्हाट्सएप/i.test(customerText);
-  const requestsSending = /\b(?:send|share|forward|bhej|bhejiye|bhej\s*dijiye)\b|भेज/i.test(customerText);
-  const mentionsDetails = /\b(?:detail|details|info|information)\b|जानकारी|डिटेल|विवरण/i.test(customerText);
+  const requestsSending = /\b(?:send|share|forward|bhej|bhejiye|bhej\s*dijiye|kar\s*dijiye|bhejo)\b|भेज|कर\s*दीजिए/i.test(customerText);
+  const mentionsDetails = /\b(?:detail|details|info|information|photo|photos|image|images|brochure|flyer|location|property|properties)\b|जानकारी|डिटेल|विवरण|फोटो|प्रॉपर्टी/i.test(customerText);
   return mentionsWhatsApp && (requestsSending || mentionsDetails);
 }
 
@@ -122,7 +122,11 @@ async function callWorkflowLlm(systemPrompt: string, userPrompt: string, maxToke
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-          generationConfig: { temperature: 0.2, maxOutputTokens: maxTokens },
+          generationConfig: {
+            temperature: 0.2,
+            maxOutputTokens: Math.max(maxTokens, 256),
+            thinkingConfig: { thinkingBudget: 0 },
+          },
         }),
         signal: controller.signal,
       });
