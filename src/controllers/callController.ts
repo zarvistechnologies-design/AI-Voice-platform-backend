@@ -36,6 +36,7 @@ import {
     uploadRecordingObject,
 } from "../services/recordingStorageService.js";
 import { HttpError } from "../utils/httpError.js";
+import { CSV_UTF8_BOM, formatCsvRow } from "../utils/csv.js";
 import {
   recordingAccessExpires,
   signRecordingAccess,
@@ -45,10 +46,6 @@ import {
 function ownerId(request: AuthenticatedRequest) {
   if (!request.user || !request.organization) throw new HttpError(401, "Authentication required.");
   return request.organization.id;
-}
-
-function escapeCsv(value: unknown) {
-  return `"${String(value ?? "").replaceAll('"', '""')}"`;
 }
 
 function escapeRegex(value: string) {
@@ -1140,7 +1137,7 @@ export async function exportCallsCsv(request: AuthenticatedRequest, response: Re
   ];
   response
     .status(200)
-    .type("text/csv")
+    .setHeader("Content-Type", "text/csv; charset=utf-8")
     .setHeader("Content-Disposition", `attachment; filename="calls-${new Date().toISOString().slice(0, 10)}.csv"`)
-    .send(rows.map((row) => row.map(escapeCsv).join(",")).join("\n"));
+    .send(CSV_UTF8_BOM + rows.map((row) => formatCsvRow(row)).join(""));
 }
