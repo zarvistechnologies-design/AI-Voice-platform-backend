@@ -15,6 +15,7 @@ import { PhoneNumberCallAdmissionModel } from "../models/PhoneNumberCallAdmissio
 import { ScheduledCallbackModel } from "../models/ScheduledCallback.js";
 import { VoiceAgentModel } from "../models/VoiceAgent.js";
 import { HttpError } from "../utils/httpError.js";
+import { CSV_UTF8_BOM, formatCsvRow } from "../utils/csv.js";
 import { normalizeE164 } from "../utils/phoneNumber.js";
 import {
   organizationCallCapacity,
@@ -235,10 +236,6 @@ async function enrichCampaignLeads(leads: Record<string, unknown>[], weights?: S
       ...(qa ? { qaScore: qa.score, qaGrade: qa.grade, qaChecks: qa.checks } : {}),
     };
   });
-}
-
-function escapeCsv(value: unknown) {
-  return '"' + String(value ?? "").replaceAll('"', '""') + '"';
 }
 
 function safeCustomFields(value: unknown) {
@@ -1178,13 +1175,14 @@ export async function exportCampaignResultsCsv(request: AuthenticatedRequest, re
     'attachment; filename="campaign-' + campaign.id + '-results.csv"',
   );
   response.write(
-    [
-      "row", "name", "phone", "email", "company", "delivery_status", "business_outcome",
-      "evidence", "evidence_quote", "qa_score", "conversion_type", "conversion_status", "attributed_revenue",
-      "revenue_currency", "crm_sync_status", "attempts", "callback_status", "callback_scheduled_for",
-      "planned_follow_up_status", "planned_follow_up_due_after",
-      "last_call_status", "last_call_duration_seconds", "last_call_end_reason",
-    ].map(escapeCsv).join(",") + "\n",
+    CSV_UTF8_BOM
+      + formatCsvRow([
+        "row", "name", "phone", "email", "company", "delivery_status", "business_outcome",
+        "evidence", "evidence_quote", "qa_score", "conversion_type", "conversion_status", "attributed_revenue",
+        "revenue_currency", "crm_sync_status", "attempts", "callback_status", "callback_scheduled_for",
+        "planned_follow_up_status", "planned_follow_up_due_after",
+        "last_call_status", "last_call_duration_seconds", "last_call_end_reason",
+      ]),
   );
   const batchSize = 500;
   let lastRow = 0;
@@ -1202,7 +1200,7 @@ export async function exportCampaignResultsCsv(request: AuthenticatedRequest, re
       };
       const latest = result.latestCall;
       response.write(
-        [
+        formatCsvRow([
           result.row,
           result.name,
           result.phone,
@@ -1226,7 +1224,7 @@ export async function exportCampaignResultsCsv(request: AuthenticatedRequest, re
           latest?.status ?? "",
           latest?.durationSeconds ?? 0,
           latest?.endReason ?? latest?.errorMessage ?? "",
-        ].map(escapeCsv).join(",") + "\n",
+        ]),
       );
     }
     lastRow = Number(batch[batch.length - 1]?.row ?? lastRow);
