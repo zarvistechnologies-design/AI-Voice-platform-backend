@@ -43,6 +43,7 @@ import {
   getWhatsAppStatus,
   handleEmbeddedSignup,
   sendWhatsAppTestMessage,
+  syncWhatsAppAccounts,
   syncWhatsAppCoexistenceData,
   updateWhatsAppAccount,
 } from "../controllers/whatsappController.js";
@@ -100,6 +101,7 @@ integrationRouter.get("/:provider/preview", requireRole("owner", "admin"), async
 // WhatsApp Integration Routes
 integrationRouter.post("/whatsapp/embedded-signup", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(handleEmbeddedSignup));
 integrationRouter.post("/whatsapp/custom-api", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(connectCustomWhatsAppApi));
+integrationRouter.post("/whatsapp/sync-accounts", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(syncWhatsAppAccounts));
 integrationRouter.post("/whatsapp/coexistence/sync", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(syncWhatsAppCoexistenceData));
 integrationRouter.get("/whatsapp/status", asyncHandler(getWhatsAppStatus));
 integrationRouter.patch("/whatsapp/accounts/:phoneNumberId", requireRole("owner", "admin"), requireWhiteLabelWriteAccess, asyncHandler(updateWhatsAppAccount));

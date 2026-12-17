@@ -114,16 +114,22 @@ export async function handleEmbeddedSignup(request: AuthenticatedRequest, respon
 
   let finalWabaId = wabaId?.trim();
   let finalPhoneNumberId = phoneNumberId?.trim();
+  const isOAuthEmbeddedSignup = Boolean(code?.trim());
+  const discoverAllOnToken = Boolean(
+    isOAuthEmbeddedSignup
+    || !finalPhoneNumberId
+    || (request.body as { syncAllWabas?: boolean }).syncAllWabas,
+  );
 
-  // If WABA ID wasn't captured from popup postMessage, discover it from the token
-  if (!finalWabaId) {
-    const discoveredWabas = await getWabaIdsFromToken(accessToken);
-    if (discoveredWabas.length > 0) {
-      finalWabaId = discoveredWabas[0];
-    }
+  // Discover all WABAs authorized on this token (supports multi-WABA / Partner sharing)
+  const discoveredWabas = discoverAllOnToken || !finalWabaId
+    ? await getWabaIdsFromToken(accessToken)
+    : [];
+  if (!finalWabaId && discoveredWabas.length > 0) {
+    finalWabaId = discoveredWabas[0];
   }
 
-  // Discover all phone numbers on the WABA
+  // Discover all phone numbers on the primary WABA
   let wabaPhoneNumbers: Array<{ id: string; display_phone_number?: string; verified_name?: string; quality_rating?: string; code_verification_status?: string }> = [];
   if (finalWabaId) {
     try {
@@ -245,46 +251,35 @@ export async function handleEmbeddedSignup(request: AuthenticatedRequest, respon
     { upsert: true, new: true },
   );
 
-  // If the WABA has additional phone numbers discovered during Embedded Signup (and user didn't manually restrict to 1), auto-link them too
-  if (!phoneNumberId?.trim() && wabaPhoneNumbers.length > 1) {
-    for (let idx = 0; idx < wabaPhoneNumbers.length; idx++) {
-      const extra = wabaPhoneNumbers[idx];
-      if (!extra?.id || extra.id === finalPhoneNumberId) continue;
-      const alreadyExists = existingAccounts.some((acc) => acc.accountId === extra.id);
-      if (alreadyExists) continue;
-      await ProviderIntegrationModel.findOneAndUpdate(
-        { ownerId, provider: "whatsapp", accountId: extra.id },
-        {
-          $set: {
-            accountId: extra.id,
-            secretEncrypted,
-            status: "connected",
-            lastVerifiedAt: new Date(),
-            metadata: {
-              wabaId: finalWabaId,
-              phoneNumberId: extra.id,
-              displayPhoneNumber: extra.display_phone_number || extra.id,
-              verifiedName: extra.verified_name || phoneDetails.verifiedName,
-              qualityRating: extra.quality_rating || "GREEN",
-              codeVerificationStatus: extra.code_verification_status || "VERIFIED",
-              label: extra.verified_name || `Line ${existingAccounts.length + idx + 1}`,
-              isPrimary: false,
-              ...(businessPortfolio ? { businessId: businessPortfolio.id, businessName: businessPortfolio.name } : {}),
-            },
-          },
-        },
-        { upsert: true, new: true },
-      );
-    }
+  // Sync any extra phone numbers on the same WABA as well as any additional WABAs shared with this token
+  let linkedExtraCount = 0;
+  if (discoverAllOnToken) {
+    const extraResult = await syncAdditionalWabasAndPhones({
+      ownerId,
+      accessToken,
+      secretEncrypted,
+      primaryPhoneNumberId: finalPhoneNumberId,
+      primaryWabaId: finalWabaId,
+      primaryWabaPhones: wabaPhoneNumbers,
+      discoveredWabas,
+      existingCount: existingAccounts.length,
+      fallbackVerifiedName: phoneDetails.verifiedName,
+      businessPortfolio,
+    });
+    linkedExtraCount = extraResult.addedCount;
   }
 
   await invalidateDashboardCache(ownerId);
 
+  const totalConnectedNow = 1 + linkedExtraCount;
   response.status(200).json({
     ok: true,
     message: coexistence
       ? "WhatsApp Business App Coexistence connected successfully."
-      : "WhatsApp Business number connected successfully.",
+      : linkedExtraCount > 0
+        ? `Connected ${totalConnectedNow} WhatsApp Business lines successfully.`
+        : "WhatsApp Business number connected successfully.",
+    linkedExtraCount,
     phoneDetails: {
       wabaId: finalWabaId,
       phoneNumberId: finalPhoneNumberId,
@@ -295,6 +290,215 @@ export async function handleEmbeddedSignup(request: AuthenticatedRequest, respon
       coexistence: integrationMetadata.coexistence,
     },
     ...(coexistenceSync ? { coexistenceSync } : {}),
+  });
+}
+
+async function syncAdditionalWabasAndPhones(input: {
+  ownerId: string;
+  accessToken: string;
+  secretEncrypted: string;
+  primaryPhoneNumberId?: string;
+  primaryWabaId?: string;
+  primaryWabaPhones?: Array<{ id: string; display_phone_number?: string; verified_name?: string; quality_rating?: string; code_verification_status?: string }>;
+  discoveredWabas: string[];
+  existingCount: number;
+  fallbackVerifiedName?: string;
+  businessPortfolio?: { id: string; name: string };
+  markFirstPrimary?: boolean;
+}): Promise<{ syncedCount: number; addedCount: number; wabaIds: string[] }> {
+  const existingDocs = await ProviderIntegrationModel.find({
+    ownerId: input.ownerId,
+    provider: "whatsapp",
+    status: "connected",
+  });
+  const existingById = new Map(existingDocs.map((doc) => [doc.accountId, doc]));
+  let hasAnyPrimary = existingDocs.some((doc) => Boolean((doc.metadata as Record<string, unknown> | undefined)?.isPrimary));
+
+  const orderedWabas = [...new Set([
+    ...(input.primaryWabaId ? [input.primaryWabaId] : []),
+    ...input.discoveredWabas,
+  ])].filter(Boolean);
+
+  let syncedCount = 0;
+  let addedCount = 0;
+
+  for (const wId of orderedWabas) {
+    if (wId !== input.primaryWabaId) {
+      await subscribeWabaApp(wId, input.accessToken).catch((err) => {
+        console.warn(`Webhook subscription warning for WABA ${wId}:`, err);
+      });
+    }
+
+    const phones = wId === input.primaryWabaId && input.primaryWabaPhones
+      ? input.primaryWabaPhones
+      : await getWabaPhoneNumbers(wId, input.accessToken);
+
+    for (const phone of phones) {
+      if (!phone?.id || phone.id === input.primaryPhoneNumberId) continue;
+      const prev = existingById.get(phone.id);
+      const prevMeta = ((prev?.metadata ?? {}) as Record<string, unknown>);
+      const shouldSetPrimary = Boolean(input.markFirstPrimary && !hasAnyPrimary && !prev);
+      if (shouldSetPrimary) hasAnyPrimary = true;
+
+      const label = String(
+        prevMeta.label
+        || phone.verified_name
+        || phone.display_phone_number
+        || `Line ${existingById.size + addedCount + 1}`,
+      );
+
+      await ProviderIntegrationModel.findOneAndUpdate(
+        { ownerId: input.ownerId, provider: "whatsapp", accountId: phone.id },
+        {
+          $set: {
+            accountId: phone.id,
+            secretEncrypted: input.secretEncrypted,
+            status: "connected",
+            lastVerifiedAt: new Date(),
+            metadata: {
+              ...prevMeta,
+              wabaId: wId,
+              phoneNumberId: phone.id,
+              displayPhoneNumber: phone.display_phone_number || String(prevMeta.displayPhoneNumber || phone.id),
+              verifiedName: phone.verified_name || String(prevMeta.verifiedName || input.fallbackVerifiedName || "WhatsApp Business"),
+              qualityRating: phone.quality_rating || String(prevMeta.qualityRating || "GREEN"),
+              codeVerificationStatus: phone.code_verification_status || String(prevMeta.codeVerificationStatus || "VERIFIED"),
+              label,
+              isPrimary: Boolean(prevMeta.isPrimary || shouldSetPrimary),
+              ...(input.businessPortfolio ? { businessId: input.businessPortfolio.id, businessName: input.businessPortfolio.name } : {}),
+            },
+          },
+        },
+        { upsert: true, new: true },
+      );
+
+      syncedCount += 1;
+      if (!prev) {
+        addedCount += 1;
+      }
+    }
+  }
+
+  return { syncedCount, addedCount, wabaIds: orderedWabas };
+}
+
+/**
+ * Discovers and imports all WABAs and phone numbers authorized on either a provided
+ * Meta Partner/System User token or the workspace's existing connected Meta tokens.
+ */
+export async function syncWhatsAppAccounts(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const body = (request.body || {}) as { accessToken?: string; wabaIds?: string[] | string };
+  const explicitToken = typeof body.accessToken === "string" ? body.accessToken.trim() : "";
+
+  const explicitWabaIds = Array.isArray(body.wabaIds)
+    ? body.wabaIds.map((id) => String(id).trim()).filter((id) => /^\d{5,30}$/.test(id))
+    : typeof body.wabaIds === "string"
+      ? body.wabaIds.split(/[\s,;]+/).map((id) => id.trim()).filter((id) => /^\d{5,30}$/.test(id))
+      : [];
+
+  const tokenSources: Array<{ accessToken: string; secretEncrypted: string; knownWabas: string[] }> = [];
+
+  if (explicitToken) {
+    tokenSources.push({
+      accessToken: explicitToken,
+      secretEncrypted: encryptSecret(explicitToken),
+      knownWabas: explicitWabaIds,
+    });
+  } else {
+    const existing = await ProviderIntegrationModel.find({
+      ownerId,
+      provider: "whatsapp",
+      status: "connected",
+    }).select("+secretEncrypted");
+
+    const byToken = new Map<string, { accessToken: string; secretEncrypted: string; knownWabas: Set<string> }>();
+    for (const item of existing) {
+      const meta = (item.metadata ?? {}) as Record<string, unknown>;
+      if (isCustomWhatsAppApiMetadata(meta) || !item.secretEncrypted) continue;
+      let decoded = "";
+      try {
+        decoded = decryptSecret(item.secretEncrypted);
+      } catch {
+        continue;
+      }
+      if (!decoded) continue;
+      const entry = byToken.get(decoded) ?? {
+        accessToken: decoded,
+        secretEncrypted: item.secretEncrypted,
+        knownWabas: new Set<string>(explicitWabaIds),
+      };
+      const wId = String(meta.wabaId || "").trim();
+      if (/^\d{5,30}$/.test(wId)) entry.knownWabas.add(wId);
+      byToken.set(decoded, entry);
+    }
+
+    for (const entry of byToken.values()) {
+      tokenSources.push({
+        accessToken: entry.accessToken,
+        secretEncrypted: entry.secretEncrypted,
+        knownWabas: [...entry.knownWabas],
+      });
+    }
+  }
+
+  if (tokenSources.length === 0) {
+    throw new HttpError(
+      400,
+      "Connect a Meta WhatsApp account or provide a Meta System User Access Token to sync.",
+    );
+  }
+
+  let totalSynced = 0;
+  let totalAdded = 0;
+  const allWabaIds = new Set<string>();
+
+  for (const source of tokenSources) {
+    const tokenWabas = await getWabaIdsFromToken(source.accessToken);
+    const mergedWabas = [...new Set([...source.knownWabas, ...tokenWabas])];
+    if (mergedWabas.length === 0) continue;
+
+    let portfolio: { id: string; name: string } | undefined;
+    try {
+      const portfolios = await getBusinessPortfolios(source.accessToken);
+      if (portfolios.length === 1) portfolio = portfolios[0];
+    } catch {
+      /* business_management scope optional */
+    }
+
+    const res = await syncAdditionalWabasAndPhones({
+      ownerId,
+      accessToken: source.accessToken,
+      secretEncrypted: source.secretEncrypted,
+      discoveredWabas: mergedWabas,
+      existingCount: 0,
+      businessPortfolio: portfolio,
+      markFirstPrimary: true,
+    });
+    totalSynced += res.syncedCount;
+    totalAdded += res.addedCount;
+    for (const id of res.wabaIds) allWabaIds.add(id);
+  }
+
+  if (allWabaIds.size === 0) {
+    throw new HttpError(
+      400,
+      "No WABAs were returned by this Meta token. Enter the WABA IDs shared in Meta Partner or add each line via '+ Add Number'.",
+    );
+  }
+
+  await invalidateDashboardCache(ownerId);
+
+  const message = totalAdded > 0
+    ? `Synced ${allWabaIds.size} WABA(s) from Meta and added ${totalAdded} new WhatsApp number(s).`
+    : `Checked ${allWabaIds.size} WABA(s) from Meta (${totalSynced} line(s) active). No new unlinked numbers were found on these token(s).`;
+
+  response.status(200).json({
+    ok: true,
+    syncedCount: totalSynced,
+    addedCount: totalAdded,
+    discoveredWabaIds: [...allWabaIds],
+    message,
   });
 }
 
@@ -573,8 +777,11 @@ export async function getWhatsAppStatus(request: AuthenticatedRequest, response:
   const subscriptionStates = await Promise.all(
     [...uniqueWabas].map(([wabaId, encryptedToken]) => ensureWabaWebhookSubscription(wabaId, encryptedToken, forceWebhookRefresh)),
   );
-  const appWebhookStatus = await getWhatsAppAppWebhookSubscriptionStatus(forceWebhookRefresh);
+  const appWebhookStatus = uniqueWabas.size > 0
+    ? await getWhatsAppAppWebhookSubscriptionStatus(forceWebhookRefresh)
+    : { subscribed: true, coexistenceSubscribed: true, missingCoexistenceFields: [] as string[] };
   const hasCoexistenceAccount = accounts.some((acc) => acc.coexistence);
+  const hasMetaAccount = uniqueWabas.size > 0;
 
   response.status(200).json({
     connected: true,
@@ -584,10 +791,10 @@ export async function getWhatsAppStatus(request: AuthenticatedRequest, response:
     metadata: primary.metadata ?? {},
     accounts,
     webhook: {
-      subscribed: appWebhookStatus.subscribed && subscriptionStates.length > 0 && subscriptionStates.every(Boolean),
+      subscribed: !hasMetaAccount || (appWebhookStatus.subscribed && subscriptionStates.length > 0 && subscriptionStates.every(Boolean)),
       coexistenceSubscribed: !hasCoexistenceAccount || (appWebhookStatus.coexistenceSubscribed && subscriptionStates.length > 0 && subscriptionStates.every(Boolean)),
       missingCoexistenceFields: hasCoexistenceAccount ? appWebhookStatus.missingCoexistenceFields : [],
-      receiverReady: Boolean(env.metaAppSecret),
+      receiverReady: !hasMetaAccount || Boolean(env.metaAppSecret),
       callbackUrl: `${env.backendPublicUrl.replace(/\/$/, "")}/api/webhooks/whatsapp`,
     },
   });

@@ -428,57 +428,86 @@ export async function getBusinessPortfolios(accessToken: string): Promise<MetaBu
 }
 
 /**
- * Inspects the token with Meta debug_token endpoint or /me/whatsapp_business_accounts
- * to automatically retrieve associated WhatsApp Business Account IDs.
+ * Inspects the token with Meta debug_token endpoint and /me/businesses
+ * to retrieve all associated WhatsApp Business Account IDs (owned + partner/client-shared).
  */
 export async function getWabaIdsFromToken(accessToken: string): Promise<string[]> {
-  const wabaIds: string[] = [];
+  const seen = new Set<string>();
+  const addId = (raw: unknown) => {
+    const id = typeof raw === "string" || typeof raw === "number" ? String(raw).trim() : "";
+    if (/^\d{5,30}$/.test(id)) seen.add(id);
+  };
 
-  // 1. Inspect granular_scopes from debug_token
+  // 1. Inspect granular_scopes from debug_token (works even when business_management is omitted)
+  if (env.metaAppId && env.metaAppSecret) {
+    try {
+      const debugUrl = new URL(`${GRAPH_BASE_URL}/debug_token`);
+      debugUrl.searchParams.set("input_token", accessToken);
+      debugUrl.searchParams.set("access_token", `${env.metaAppId}|${env.metaAppSecret}`);
+
+      const res = await fetch(debugUrl.toString(), { signal: AbortSignal.timeout(10_000) });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const tokenData = data.data as Record<string, unknown> | undefined;
+      const granularScopes = Array.isArray(tokenData?.granular_scopes)
+        ? (tokenData.granular_scopes as Array<Record<string, unknown>>)
+        : [];
+
+      for (const scope of granularScopes) {
+        if (
+          (scope.scope === "whatsapp_business_management" || scope.scope === "whatsapp_business_messaging")
+          && Array.isArray(scope.target_ids)
+        ) {
+          for (const id of scope.target_ids) addId(id);
+        }
+      }
+    } catch (err) {
+      console.warn("debug_token check failed, falling back to /me/businesses:", err);
+    }
+  }
+
+  // 2. Query /me/businesses for owned and partner/client-shared WABAs
   try {
-    const debugUrl = new URL(`${GRAPH_BASE_URL}/debug_token`);
-    debugUrl.searchParams.set("input_token", accessToken);
-    debugUrl.searchParams.set("access_token", `${env.metaAppId}|${env.metaAppSecret}`);
-
-    const res = await fetch(debugUrl.toString());
+    const url = new URL(`${GRAPH_BASE_URL}/${env.whatsappApiVersion}/me/businesses`);
+    url.searchParams.set(
+      "fields",
+      "id,name,owned_whatsapp_business_accounts{id,name},client_whatsapp_business_accounts{id,name}",
+    );
+    url.searchParams.set("limit", "100");
+    const res = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(12_000),
+    });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    const tokenData = data.data as Record<string, unknown> | undefined;
-    const granularScopes = Array.isArray(tokenData?.granular_scopes)
-      ? (tokenData.granular_scopes as Array<Record<string, unknown>>)
-      : [];
-
-    for (const scope of granularScopes) {
-      if (scope.scope === "whatsapp_business_management" && Array.isArray(scope.target_ids)) {
-        for (const id of scope.target_ids) {
-          if (typeof id === "string" && id.trim()) {
-            wabaIds.push(id.trim());
-          }
+    const businesses = Array.isArray(data.data) ? (data.data as Array<Record<string, unknown>>) : [];
+    for (const biz of businesses) {
+      for (const edgeKey of ["owned_whatsapp_business_accounts", "client_whatsapp_business_accounts"] as const) {
+        const edge = biz[edgeKey] as { data?: Array<Record<string, unknown>> } | undefined;
+        if (Array.isArray(edge?.data)) {
+          for (const acc of edge.data) addId(acc.id);
         }
       }
     }
   } catch (err) {
-    console.warn("debug_token check failed, falling back to /me/whatsapp_business_accounts:", err);
+    console.warn("Could not retrieve WABAs from /me/businesses:", err);
   }
 
-  if (wabaIds.length > 0) return wabaIds;
-
-  // 2. Fallback: Query /me/whatsapp_business_accounts
-  try {
-    const url = `${GRAPH_BASE_URL}/${env.whatsappApiVersion}/me/whatsapp_business_accounts`;
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    const accounts = Array.isArray(data.data) ? (data.data as Array<Record<string, unknown>>) : [];
-    for (const acc of accounts) {
-      const id = String(acc.id ?? "").trim();
-      if (id) wabaIds.push(id);
+  // 3. Fallback: Query /me/whatsapp_business_accounts if supported by token type
+  if (seen.size === 0) {
+    try {
+      const url = `${GRAPH_BASE_URL}/${env.whatsappApiVersion}/me/whatsapp_business_accounts`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const accounts = Array.isArray(data.data) ? (data.data as Array<Record<string, unknown>>) : [];
+      for (const acc of accounts) addId(acc.id);
+    } catch (err) {
+      console.warn("Could not retrieve accounts from /me/whatsapp_business_accounts:", err);
     }
-  } catch (err) {
-    console.warn("Could not retrieve accounts from /me/whatsapp_business_accounts:", err);
   }
 
-  return wabaIds;
+  return [...seen];
 }
 
 /**
@@ -487,11 +516,14 @@ export async function getWabaIdsFromToken(accessToken: string): Promise<string[]
 export async function getWabaPhoneNumbers(
   wabaId: string,
   accessToken: string,
-): Promise<Array<{ id: string; display_phone_number?: string; verified_name?: string }>> {
+): Promise<Array<{ id: string; display_phone_number?: string; verified_name?: string; quality_rating?: string; code_verification_status?: string }>> {
   try {
-    const url = `${GRAPH_BASE_URL}/${env.whatsappApiVersion}/${wabaId.trim()}/phone_numbers`;
-    const res = await fetch(url, {
+    const url = new URL(`${GRAPH_BASE_URL}/${env.whatsappApiVersion}/${wabaId.trim()}/phone_numbers`);
+    url.searchParams.set("fields", "id,display_phone_number,verified_name,quality_rating,code_verification_status");
+    url.searchParams.set("limit", "100");
+    const res = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(12_000),
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || !Array.isArray(data.data)) {
@@ -503,6 +535,9 @@ export async function getWabaPhoneNumbers(
         display_phone_number:
           typeof item.display_phone_number === "string" ? item.display_phone_number : undefined,
         verified_name: typeof item.verified_name === "string" ? item.verified_name : undefined,
+        quality_rating: typeof item.quality_rating === "string" ? item.quality_rating : undefined,
+        code_verification_status:
+          typeof item.code_verification_status === "string" ? item.code_verification_status : undefined,
       }))
       .filter((item: { id: string }) => Boolean(item.id));
   } catch {

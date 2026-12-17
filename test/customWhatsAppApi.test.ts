@@ -7,6 +7,7 @@ import {
   sendCustomWhatsAppMessage,
   validateCustomWhatsAppUrl,
 } from "../src/services/customWhatsAppApiService.js";
+import { getWabaIdsFromToken, getWabaPhoneNumbers } from "../src/services/whatsappService.js";
 
 test("validateCustomWhatsAppUrl allows public HTTPS URLs and blocks HTTP or private hosts", () => {
   assert.equal(
@@ -112,6 +113,55 @@ test("sendCustomWhatsAppMessage dispatches template with auth header and extract
         { name: "2", value: "5 PM" },
       ],
     });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("getWabaIdsFromToken discovers both owned and partner-shared client WABAs without duplicates", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes("/debug_token")) {
+      return new Response(JSON.stringify({
+        data: {
+          granular_scopes: [
+            { scope: "whatsapp_business_management", target_ids: ["111111111111111"] },
+            { scope: "whatsapp_business_messaging", target_ids: ["222222222222222", "111111111111111"] },
+          ],
+        },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (url.includes("/me/businesses")) {
+      return new Response(JSON.stringify({
+        data: [
+          {
+            id: "biz-1",
+            name: "Vozon Partner",
+            owned_whatsapp_business_accounts: { data: [{ id: "111111111111111" }] },
+            client_whatsapp_business_accounts: { data: [{ id: "222222222222222" }, { id: "333333333333333" }] },
+          },
+        ],
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (url.includes("/phone_numbers")) {
+      return new Response(JSON.stringify({
+        data: [
+          { id: "999000111222", display_phone_number: "+91 99091 66657", verified_name: "Jyoti 2", quality_rating: "GREEN" },
+        ],
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const wabaIds = await getWabaIdsFromToken("test-partner-token");
+    assert.deepEqual(wabaIds, ["111111111111111", "222222222222222", "333333333333333"]);
+
+    const phones = await getWabaPhoneNumbers("333333333333333", "test-partner-token");
+    assert.equal(phones.length, 1);
+    assert.equal(phones[0].id, "999000111222");
+    assert.equal(phones[0].quality_rating, "GREEN");
   } finally {
     globalThis.fetch = originalFetch;
   }
