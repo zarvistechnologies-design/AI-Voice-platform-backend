@@ -9,7 +9,7 @@ import { VoiceAgentModel } from "../models/VoiceAgent.js";
 import { WhatsAppTemplateModel } from "../models/WhatsAppEntities.js";
 import { HttpError } from "../utils/httpError.js";
 import { decryptSecret } from "../utils/secretCrypto.js";
-import { getWhatsAppTemplate, type WhatsAppTemplate } from "./whatsappService.js";
+import { firstHttpMediaUrl, getWhatsAppTemplate, type WhatsAppTemplate } from "./whatsappService.js";
 
 export const nodeTypes = ["trigger", "call", "whatsapp", "decision", "condition", "wait", "end", "sms", "crm", "calendar", "payment", "case"] as const;
 export const nodeSchema = z.object({
@@ -146,7 +146,25 @@ export async function validateAutomation(ownerId: string, graph: AutomationGraph
       }
       if (!isAiMode && verifyTemplates && node.config.templateName) {
         const localTemplate = await WhatsAppTemplateModel.findOne({ ownerId, name: node.config.templateName }).catch(() => null);
-        if (!localTemplate && whatsAppIntegration?.secretEncrypted) {
+        if (localTemplate) {
+          if (localTemplate.status !== "APPROVED") {
+            issues.push({ nodeId: node.id, message: "The selected WhatsApp template is not approved." });
+          } else {
+            const headerType = String(localTemplate.headerType || "NONE").toUpperCase();
+            const isMediaHeader = ["IMAGE", "VIDEO", "DOCUMENT"].includes(headerType);
+            const configuredHeaderMedia = String(
+              node.config.headerMediaUrl || node.config.mediaUrls || node.config.mediaUrl || localTemplate.headerMediaUrl || "",
+            ).trim();
+            const hasValidHeaderMedia = Boolean(
+              firstHttpMediaUrl(configuredHeaderMedia) || /\{\{[a-zA-Z0-9_]+\}\}/.test(configuredHeaderMedia),
+            );
+            if (isMediaHeader && !hasValidHeaderMedia) {
+              issues.push({ nodeId: node.id, message: `Provide a public HTTPS media URL for this template's ${headerType.toLowerCase()} header.` });
+            } else if ((!isMediaHeader && !["NONE", "TEXT"].includes(headerType)) || (headerType === "TEXT" && /\{\{\d+\}\}/.test(localTemplate.headerText || "")) || localTemplate.buttons.some((button) => /\{\{\d+\}\}/.test(button.value || ""))) {
+              issues.push({ nodeId: node.id, message: "This template needs header or button parameters that this workflow block does not support." });
+            }
+          }
+        } else if (whatsAppIntegration?.secretEncrypted) {
           try {
             const wabaId = String((whatsAppIntegration.metadata as Record<string, unknown> | null)?.wabaId ?? "");
             const template = await getWhatsAppTemplate(wabaId, decryptSecret(whatsAppIntegration.secretEncrypted), node.config.templateName, node.config.language || "en");
@@ -217,8 +235,27 @@ export function whatsAppTemplateIssues(node: AutomationNode, template: WhatsAppT
   const requiredCount = placeholders.length ? Math.max(...placeholders) : 0;
   const providedCount = (node.config.bodyVariables ?? "").split(",").map((value) => value.trim()).filter(Boolean).length;
   if (requiredCount !== providedCount) issues.push({ nodeId: node.id, message: `This template requires ${requiredCount} body variable${requiredCount === 1 ? "" : "s"}; map exactly that many values.` });
-  if (template.components.some((component) => component.type?.toUpperCase() !== "BODY" && (component.format && component.format !== "TEXT" || /\{\{\d+\}\}/.test(JSON.stringify(component))))) {
-    issues.push({ nodeId: node.id, message: "This template needs header or button parameters that this workflow block does not support." });
+  const header = template.components.find((component) => component.type?.toUpperCase() === "HEADER");
+  const headerFormat = String(header?.format || "NONE").toUpperCase();
+  const isMediaHeader = ["IMAGE", "VIDEO", "DOCUMENT"].includes(headerFormat);
+  if (isMediaHeader) {
+    const rawHeaderUrl = String(
+      node.config.headerMediaUrl ||
+      node.config.mediaUrls ||
+      node.config.mediaUrl ||
+      header?.example?.header_handle?.[0] ||
+      "",
+    ).trim();
+    const hasHeaderMedia = Boolean(firstHttpMediaUrl(rawHeaderUrl) || /\{\{[a-zA-Z0-9_]+\}\}/.test(rawHeaderUrl));
+    if (!hasHeaderMedia) {
+      issues.push({ nodeId: node.id, message: `Provide a public HTTPS media URL for this template's ${headerFormat.toLowerCase()} header.` });
+    }
+  } else if (header && ((header.format && header.format !== "TEXT") || /\{\{\d+\}\}/.test(header.text ?? ""))) {
+    issues.push({ nodeId: node.id, message: "This template needs header parameters that this workflow block does not support." });
+  }
+  const buttons = template.components.find((component) => component.type?.toUpperCase() === "BUTTONS");
+  if (buttons && /\{\{\d+\}\}/.test(JSON.stringify(buttons))) {
+    issues.push({ nodeId: node.id, message: "This template needs button parameters that this workflow block does not support." });
   }
   return issues;
 }

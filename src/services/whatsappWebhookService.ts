@@ -2111,12 +2111,6 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
     { contactName: customerName, contactPhone: phone, inboundMessage: flowCtx.message || flowCtx.orderNumber || "" },
   );
 
-  if (flowMedia) {
-    const mediaOpts: Parameters<typeof sendWhatsAppMessage>[3] =
-      flowMedia.type === "image" ? { type: "image", image: { link: flowMedia.url } } : { type: "document", document: { link: flowMedia.url } };
-    await sendWhatsAppMessage(connectedWaba.phoneNumberId, connectedWaba.accessToken, phone, mediaOpts).catch(() => undefined);
-  }
-
   const builtMsg = buildWhatsAppSendOptionsForMessage({
     bodyText: finalMessage,
     primaryMessageNode,
@@ -2127,6 +2121,12 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
     inboundText: flowCtx.message || flowCtx.orderNumber || "",
   });
   const sendOptions = builtMsg.sendOptions;
+
+  if (flowMedia && sendOptions.type !== "template") {
+    const mediaOpts: Parameters<typeof sendWhatsAppMessage>[3] =
+      flowMedia.type === "image" ? { type: "image", image: { link: flowMedia.url } } : { type: "document", document: { link: flowMedia.url } };
+    await sendWhatsAppMessage(connectedWaba.phoneNumberId, connectedWaba.accessToken, phone, mediaOpts).catch(() => undefined);
+  }
 
   const sendResult = await sendWhatsAppMessage(
     connectedWaba.phoneNumberId,
