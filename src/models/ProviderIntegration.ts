@@ -13,6 +13,15 @@ const providerIntegrationSchema = new Schema(
   { timestamps: true },
 );
 
+providerIntegrationSchema.index(
+  { ownerId: 1, provider: 1, accountId: 1 },
+  {
+    name: "ownerId_1_provider_1_whatsapp_accountId_1",
+    unique: true,
+    partialFilterExpression: { provider: "whatsapp" },
+  },
+);
+
 export type ProviderIntegration = InferSchemaType<typeof providerIntegrationSchema>;
 export const ProviderIntegrationModel = model<ProviderIntegration>(
   "ProviderIntegration",

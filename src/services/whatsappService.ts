@@ -382,7 +382,15 @@ export async function exchangeEmbeddedSignupCode(code: string): Promise<string> 
   url.searchParams.set("client_secret", env.metaAppSecret);
   url.searchParams.set("code", code.trim());
 
-  const response = await fetch(url.toString(), { method: "GET" });
+  let response: Response;
+  try {
+    response = await fetch(url.toString(), { method: "GET", signal: AbortSignal.timeout(15_000) });
+  } catch (err) {
+    throw new HttpError(
+      502,
+      `Could not reach Meta OAuth API: ${err instanceof Error ? err.message : "network error"}`,
+    );
+  }
   const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 
   if (!response.ok || !data.access_token) {
@@ -589,26 +597,33 @@ export async function triggerCoexistenceSync(
   if (!cleanId) throw new HttpError(400, "Phone number ID is required.");
 
   const requestSync = async (syncType: "smb_app_state_sync" | "history") => {
-    const response = await fetch(`${GRAPH_BASE_URL}/${env.whatsappApiVersion}/${encodeURIComponent(cleanId)}/smb_app_data`, {
-      method: "POST",
-      signal: AbortSignal.timeout(15_000),
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        sync_type: syncType,
-      }),
-    });
-    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!response.ok) {
-      const message = (data.error && typeof data.error === "object" && "message" in data.error)
-        ? String((data.error as { message: unknown }).message)
-        : `HTTP ${response.status}`;
-      return { ok: false, error: `${syncType}: ${message}` };
+    try {
+      const response = await fetch(`${GRAPH_BASE_URL}/${env.whatsappApiVersion}/${encodeURIComponent(cleanId)}/smb_app_data`, {
+        method: "POST",
+        signal: AbortSignal.timeout(15_000),
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          sync_type: syncType,
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!response.ok) {
+        const message = (data.error && typeof data.error === "object" && "message" in data.error)
+          ? String((data.error as { message: unknown }).message)
+          : `HTTP ${response.status}`;
+        return { ok: false, error: `${syncType}: ${message}` };
+      }
+      return { ok: true, error: "" };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `${syncType}: ${err instanceof Error ? err.message : "network error"}`,
+      };
     }
-    return { ok: true, error: "" };
   };
 
   const [stateSync, historySync] = await Promise.all([

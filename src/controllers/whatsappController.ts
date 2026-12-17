@@ -53,12 +53,28 @@ async function ensureWabaWebhookSubscription(wabaId: string, encryptedToken: str
   return subscribed;
 }
 
+let providerIndexesChecked = false;
+async function ensureMultiWhatsAppAccountIndex() {
+  if (providerIndexesChecked) return;
+  try {
+    const indexes = await ProviderIntegrationModel.collection.indexes();
+    const staleUnique = indexes.find((idx) => idx.name === "ownerId_1_provider_1" && idx.unique);
+    if (staleUnique) {
+      await ProviderIntegrationModel.collection.dropIndex("ownerId_1_provider_1");
+    }
+    providerIndexesChecked = true;
+  } catch (err) {
+    console.warn("Could not check providerintegrations indexes:", err instanceof Error ? err.message : err);
+  }
+}
+
 /**
  * Handles the Embedded Signup callback from the frontend popup.
  * Exchanges the code, registers the phone, subscribes the webhook, and stores the credentials.
  */
 export async function handleEmbeddedSignup(request: AuthenticatedRequest, response: Response) {
   const ownerId = orgId(request);
+  await ensureMultiWhatsAppAccountIndex();
   const {
     code,
     wabaId,
@@ -388,6 +404,7 @@ async function syncAdditionalWabasAndPhones(input: {
  */
 export async function syncWhatsAppAccounts(request: AuthenticatedRequest, response: Response) {
   const ownerId = orgId(request);
+  await ensureMultiWhatsAppAccountIndex();
   const body = (request.body || {}) as { accessToken?: string; wabaIds?: string[] | string };
   const explicitToken = typeof body.accessToken === "string" ? body.accessToken.trim() : "";
 
@@ -508,6 +525,7 @@ export async function syncWhatsAppAccounts(request: AuthenticatedRequest, respon
  */
 export async function connectCustomWhatsAppApi(request: AuthenticatedRequest, response: Response) {
   const ownerId = orgId(request);
+  await ensureMultiWhatsAppAccountIndex();
   const body = (request.body || {}) as {
     accountId?: string;
     providerName?: string;
@@ -690,7 +708,12 @@ export async function syncWhatsAppCoexistenceData(request: AuthenticatedRequest,
     throw new HttpError(404, "Selected WhatsApp number credentials could not be loaded.");
   }
 
-  const accessToken = decryptSecret(integration.secretEncrypted);
+  let accessToken: string;
+  try {
+    accessToken = decryptSecret(integration.secretEncrypted);
+  } catch {
+    throw new HttpError(409, "Stored WhatsApp credentials could not be decrypted. Reconnect the WhatsApp line.");
+  }
   const syncResult = await triggerCoexistenceSync(integration.accountId, accessToken);
 
   integration.metadata = {

@@ -11,7 +11,35 @@ const LEGACY_INDEXES: ReadonlyArray<readonly [collection: string, indexName: str
   ["billingsubscriptions", "stripeCustomerId_1"],
   ["billingsubscriptions", "stripeSubscriptionId_1"],
   ["creditwallets", "stripeCustomerId_1"],
+  // WhatsApp & DigitalBot intentionally allow multiple integrations per organization.
+  ["providerintegrations", "ownerId_1_provider_1"],
 ];
+
+async function ensureProviderIntegrationMultiLineIndexes(db: mongoose.mongo.Db) {
+  try {
+    const exists = await db.listCollections({ name: "providerintegrations" }).hasNext();
+    if (!exists) return;
+    const collection = db.collection("providerintegrations");
+    const indexes = await collection.indexes();
+    const legacyUnique = indexes.find((idx) => idx.name === "ownerId_1_provider_1" && idx.unique);
+    if (legacyUnique) {
+      await collection.dropIndex("ownerId_1_provider_1");
+      console.log("Dropped obsolete unique index providerintegrations.ownerId_1_provider_1");
+    }
+    if (!indexes.some((idx) => idx.name === "ownerId_1_provider_1_whatsapp_accountId_1")) {
+      await collection.createIndex(
+        { ownerId: 1, provider: 1, accountId: 1 },
+        {
+          name: "ownerId_1_provider_1_whatsapp_accountId_1",
+          unique: true,
+          partialFilterExpression: { provider: "whatsapp" },
+        },
+      );
+    }
+  } catch (err) {
+    console.warn("Could not verify providerintegrations multi-account indexes:", err);
+  }
+}
 
 async function dropLegacyIndexes(db: mongoose.mongo.Db) {
   for (const [collectionName, indexName] of LEGACY_INDEXES) {
@@ -55,6 +83,7 @@ export async function connectDatabase(options: { autoIndex?: boolean } = {}) {
     await connectionPromise;
     if (mongoose.connection.db) {
       await dropLegacyIndexes(mongoose.connection.db);
+      await ensureProviderIntegrationMultiLineIndexes(mongoose.connection.db);
     }
     console.log("MongoDB connected");
   } catch (error) {
