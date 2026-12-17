@@ -4931,15 +4931,8 @@ export default defineAgent({
         inboundRoom ? JSON.stringify(runtime) : dispatchMetadata,
         { authoritativeRuntime: inboundRoom },
       );
-      if (runtime.callSettings.recordingEnabled) {
-        void startCallRecording(roomName, runtime.callId).catch((error) => {
-          console.error(JSON.stringify({
-            event: "call-recording-start-failed",
-            room: roomName,
-            error: error instanceof Error ? error.message : String(error),
-          }));
-        });
-      }
+      // Recording starts inside Assistant.onEnter once session.start() and
+      // waitForCallerReady confirm active media, preventing "Start signal not received".
     }
     try {
       await applyPreviousCallerContext(runtime);

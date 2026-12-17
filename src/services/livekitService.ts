@@ -1704,7 +1704,16 @@ export async function startOutboundCall(
 
     // waitUntilAnswered succeeds only after SIP answer confirmation. Joining
     // the room can happen while dialing and must not start connected duration.
-    await markCallActive(name, metadata);
+    const activeCall = await markCallActive(name, metadata);
+    if (activeCall) {
+      void ensureCallRecordingStarted(name, activeCall).catch((error) => {
+        console.error(JSON.stringify({
+          event: "outbound-call-recording-start-failed",
+          room: name,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+      });
+    }
     await fenceSetupStage("established", {
       livekitParticipantId: participant.participantId,
       outboundSetupPending: false,
