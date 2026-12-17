@@ -988,7 +988,9 @@ export async function listAgents(request: AuthenticatedRequest, response: Respon
   const summaryOnly = request.query.view === "summary";
   const findAgents = () => {
     const query = VoiceAgentModel.find({ ownerId: userId }).sort({ createdAt: 1 });
-    return summaryOnly ? query.select("name team status phone version").lean() : query;
+    return summaryOnly
+      ? query.select("name team status phone version").lean()
+      : query.lean();
   };
   const loadAgents = async () => {
     let agents = await findAgents();
@@ -996,17 +998,20 @@ export async function listAgents(request: AuthenticatedRequest, response: Respon
       await ensureStarterAgent(userId, access, defaultAgentMaxConcurrentCalls(request));
       agents = await findAgents();
     }
-    return {
-      agents: summaryOnly
-        ? agents
-        : agents.map((agent) => normalizeAgentModels(agent as unknown as Record<string, unknown>, access)),
-    };
+    return { agents };
   };
-  response.json(
-    summaryOnly
-      ? await cachedDashboardRead(userId, "agent-summaries", loadAgents)
-      : await loadAgents(),
-  );
+
+  if (summaryOnly) {
+    response.json(await cachedDashboardRead(userId, "agent-summaries", loadAgents));
+    return;
+  }
+
+  const cached = await cachedDashboardRead(userId, "agents-list", loadAgents);
+  response.json({
+    agents: cached.agents.map((agent) =>
+      normalizeAgentModels({ ...(agent as unknown as Record<string, unknown>) }, access),
+    ),
+  });
 }
 
 export async function getAgent(request: AuthenticatedRequest, response: Response) {

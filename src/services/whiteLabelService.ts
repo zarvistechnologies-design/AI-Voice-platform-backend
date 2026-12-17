@@ -27,7 +27,9 @@ import {
 } from "./whiteLabelModelAccessService.js";
 
 const hostnameCache = new Map<string, { expiresAt: number; value: PublicBrandConfig | null }>();
+const requestContextCache = new Map<string, { expiresAt: number; value: WhiteLabelRequestContext | null }>();
 const HOSTNAME_CACHE_TTL_MS = 30_000;
+const MAX_REQUEST_CONTEXT_CACHE = 1000;
 
 export type PublicBrandConfig = {
   source: "platform" | "white_label";
@@ -743,23 +745,47 @@ export async function resolveWhiteLabelRequestContext(request: Request): Promise
   const source = browserOrigin(request) ?? requestHostOrigin(request);
   if (!source) return null;
   if (isPlatformHostname(source.hostname)) return null;
+
+  const cacheKey = `${source.hostname}|${source.origin}`;
+  const cached = requestContextCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
+  const cacheResult = (value: WhiteLabelRequestContext | null) => {
+    if (requestContextCache.size >= MAX_REQUEST_CONTEXT_CACHE) {
+      requestContextCache.clear();
+    }
+    requestContextCache.set(cacheKey, {
+      expiresAt: Date.now() + HOSTNAME_CACHE_TTL_MS,
+      value,
+    });
+    return value;
+  };
+
   const domain = await WhiteLabelDomainModel.findOne({
     hostname: source.hostname,
     status: "active",
     kind: { $in: ["app", "api", "link"] },
-  });
-  if (!domain) return null;
+  })
+    .select("accountId brandId kind")
+    .lean();
+  if (!domain) return cacheResult(null);
   const [account, brand, relatedDomains] = await Promise.all([
     WhiteLabelAccountModel.findOne({
       _id: domain.accountId,
       status: "active",
       billingStatus: { $in: ["trialing", "active"] },
-    }),
+    })
+      .select("_id customerOnboarding")
+      .lean(),
     WhiteLabelBrandModel.findOne({
       _id: domain.brandId,
       accountId: domain.accountId,
       status: "published",
-    }),
+    })
+      .select("_id branding.productName")
+      .lean(),
     WhiteLabelDomainModel.find({
       accountId: domain.accountId,
       brandId: domain.brandId,
@@ -767,7 +793,7 @@ export async function resolveWhiteLabelRequestContext(request: Request): Promise
       kind: { $in: ["app", "api", "link"] },
     }).select("kind hostname").lean(),
   ]);
-  if (!account || !brand) return null;
+  if (!account || !brand) return cacheResult(null);
   const appDomain = relatedDomains.find((item) => item.kind === "app");
   const apiDomain = relatedDomains.find((item) => item.kind === "api");
   const linkDomain = relatedDomains.find((item) => item.kind === "link");
@@ -781,9 +807,9 @@ export async function resolveWhiteLabelRequestContext(request: Request): Promise
     : domain.kind === "api"
       ? source.origin
       : env.backendPublicUrl;
-  return {
-    accountId: account.id,
-    brandId: brand.id,
+  return cacheResult({
+    accountId: String(account._id),
+    brandId: String(brand._id),
     productName: brand.branding!.productName,
     hostname: source.hostname,
     origin: appOrigin,
@@ -792,7 +818,7 @@ export async function resolveWhiteLabelRequestContext(request: Request): Promise
     registrationMode: account.customerOnboarding?.registrationMode ?? "invite_only",
     allowGoogleSignIn: Boolean(account.customerOnboarding?.allowGoogleSignIn),
     requireEmailVerification: account.customerOnboarding?.requireEmailVerification ?? true,
-  };
+  });
 }
 
 export async function trustedClientBaseUrl(request: Request) {

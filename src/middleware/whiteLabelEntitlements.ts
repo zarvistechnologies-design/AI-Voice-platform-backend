@@ -29,6 +29,10 @@ type WhiteLabelFeature =
 
 type WhiteLabelResource = "agents" | "phoneNumbers" | "knowledgeSources" | "apiKeys";
 
+const SUBSCRIPTION_CACHE_TTL_MS = 5_000;
+const MAX_SUBSCRIPTION_CACHE = 1000;
+const subscriptionContextCache = new Map<string, { expiresAt: number; value: SubscriptionContext }>();
+
 type SubscriptionContext = {
   id: string;
   status: string;
@@ -83,6 +87,13 @@ export async function requireWhiteLabelSubscription(
       next();
       return;
     }
+    const cacheKey = `${request.organization?.id ?? ""}:${accountId}:${request.organization?.whiteLabelBrandId ?? ""}`;
+    const cachedSub = subscriptionContextCache.get(cacheKey);
+    if (cachedSub && cachedSub.expiresAt > Date.now()) {
+      request.whiteLabelSubscription = cachedSub.value;
+      next();
+      return;
+    }
     const subscription = await WhiteLabelSubscriptionModel.findOne({
       orgId: request.organization?.id,
       accountId,
@@ -90,7 +101,7 @@ export async function requireWhiteLabelSubscription(
       status: { $in: ["trialing", "active", "past_due", "paused"] },
     }).lean();
     if (!subscription) throw new HttpError(402, "No active white-label subscription is assigned to this organization.");
-    request.whiteLabelSubscription = {
+    const context: SubscriptionContext = {
       id: String(subscription._id),
       status: subscription.status,
       billingType: String((subscription.priceSnapshot as Record<string, unknown> | undefined)?.billingType ?? "subscription"),
@@ -104,6 +115,14 @@ export async function requireWhiteLabelSubscription(
       usagePricing: (subscription.usagePricingSnapshot ?? {}) as Record<string, unknown>,
       modelAccess: subscription.modelAccessSnapshot as WhiteLabelModelAccess | undefined,
     };
+    if (subscriptionContextCache.size >= MAX_SUBSCRIPTION_CACHE) {
+      subscriptionContextCache.clear();
+    }
+    subscriptionContextCache.set(cacheKey, {
+      expiresAt: Date.now() + SUBSCRIPTION_CACHE_TTL_MS,
+      value: context,
+    });
+    request.whiteLabelSubscription = context;
     next();
   } catch (error) {
     next(error);

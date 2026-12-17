@@ -404,8 +404,14 @@ export async function addCampaignLeadsForOrg(
   campaignId: string,
   leads: Record<string, unknown>[],
 ) {
-  const campaign = await findCampaignForOrg(orgId, campaignId);
-  if (campaign.status !== "draft") throw new HttpError(409, "Leads can only be added while a campaign is a draft.");
+  if (!isValidObjectId(campaignId)) throw new HttpError(400, "Valid campaignId is required.");
+  const campaign = await CampaignModel.findOne({ _id: campaignId, ownerId: orgId })
+    .select("_id ownerId status totalLeads cancellationRequestedAt")
+    .lean();
+  if (!campaign) throw new HttpError(404, "Campaign not found.");
+  if (campaign.status !== "draft" || campaign.cancellationRequestedAt != null) {
+    throw new HttpError(409, "Leads can only be added while a campaign is a draft.");
+  }
   if (!leads.length || leads.length > 500) throw new HttpError(400, "Upload between 1 and 500 leads per request.");
 
   const sanitized = leads.map((lead, index) => {
@@ -441,7 +447,7 @@ export async function addCampaignLeadsForOrg(
   const suppressions = await ContactSuppressionModel.find({
     ownerId: campaign.ownerId,
     phone: { $in: uniqueLeads.map((lead) => lead.phone) },
-  }).select("phone reason");
+  }).select("phone reason").lean();
   const suppressionByPhone = new Map(suppressions.map((item) => [item.phone, item.reason]));
 
   const operations = uniqueLeads.map((lead) => {
@@ -484,55 +490,51 @@ export async function addCampaignLeadsForOrg(
     };
   });
 
-  const importSession = await startSession();
-  let importResult: { inserted: number; total: number; suppressed: number } | undefined;
-  try {
-    importResult = await importSession.withTransaction(async () => {
-      const fence = await CampaignModel.updateOne(
-        {
+  // Execute bulkWrite without wrapping the shared Campaign document in a
+  // multi-document transaction so concurrent CRM webhooks do not hit
+  // WriteConflict retry loops. Atomic $inc maintains totalLeads accurately.
+  const result = await CampaignLeadModel.bulkWrite(operations, { ordered: false });
+  const insertedCount = result.upsertedCount ?? 0;
+
+  const [updatedCampaign, suppressed] = await Promise.all([
+    insertedCount > 0
+      ? CampaignModel.findOneAndUpdate(
+          {
+            _id: campaign._id,
+            ownerId: campaign.ownerId,
+            status: "draft",
+            cancellationRequestedAt: null,
+          },
+          { $inc: { totalLeads: insertedCount } },
+          { new: true, projection: { totalLeads: 1 } },
+        ).lean()
+      : CampaignModel.findOne({
           _id: campaign._id,
           ownerId: campaign.ownerId,
           status: "draft",
           cancellationRequestedAt: null,
-        },
-        { $set: { leadImportFence: randomUUID() } },
-        { session: importSession },
-      );
-      if (fence.matchedCount !== 1) {
-        throw new HttpError(409, "The campaign changed while leads were being imported. Refresh and retry.");
-      }
+        })
+          .select("totalLeads")
+          .lean(),
+    CampaignLeadModel.countDocuments({
+      campaignId: campaign._id,
+      status: "suppressed",
+    }),
+  ]);
 
-      const result = await CampaignLeadModel.bulkWrite(
-        operations,
-        { ordered: false, session: importSession },
-      );
-      // MongoDB does not support parallel operations on the same transaction session.
-      const total = await CampaignLeadModel.countDocuments({ campaignId: campaign._id }).session(importSession);
-      const suppressed = await CampaignLeadModel.countDocuments({
-        campaignId: campaign._id,
-        status: "suppressed",
-      }).session(importSession);
-      const totalUpdate = await CampaignModel.updateOne(
-        { _id: campaign._id, status: "draft", cancellationRequestedAt: null },
-        { $set: { totalLeads: total } },
-        { session: importSession },
-      );
-      if (totalUpdate.matchedCount !== 1) {
-        throw new HttpError(409, "The campaign changed while leads were being imported. Refresh and retry.");
-      }
-      return { inserted: result.upsertedCount, total, suppressed };
-    });
-  } finally {
-    await importSession.endSession();
+  if (!updatedCampaign) {
+    const insertedIds = Object.values(result.upsertedIds ?? {});
+    if (insertedIds.length > 0) {
+      await CampaignLeadModel.deleteMany({ _id: { $in: insertedIds }, campaignId: campaign._id });
+    }
+    throw new HttpError(409, "The campaign changed while leads were being imported. Refresh and retry.");
   }
-  if (!importResult) {
-    throw new Error("Lead import transaction completed without a result.");
-  }
+
   return {
-    inserted: importResult.inserted,
-    duplicates: leads.length - importResult.inserted,
-    total: importResult.total,
-    suppressed: importResult.suppressed,
+    inserted: insertedCount,
+    duplicates: leads.length - insertedCount,
+    total: updatedCampaign.totalLeads ?? 0,
+    suppressed,
   };
 }
 

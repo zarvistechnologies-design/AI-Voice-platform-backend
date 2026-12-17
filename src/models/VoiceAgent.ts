@@ -310,6 +310,7 @@ const voiceAgentSchema = new Schema(
 );
 
 voiceAgentSchema.index({ ownerId: 1, status: 1 });
+voiceAgentSchema.index({ ownerId: 1, createdAt: 1 });
 voiceAgentSchema.index({ ownerId: 1, createdAt: -1 });
 
 export type VoiceAgent = InferSchemaType<typeof voiceAgentSchema>;

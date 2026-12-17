@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Response } from "express";
 
 import type { AuthenticatedRequest } from "../middleware/auth.js";
+import { invalidateApiKeyAuthCache } from "../middleware/auth.js";
 import { ApiKeyModel, apiKeyScopes, type ApiKeyScope } from "../models/ApiKey.js";
 import { WebhookDeliveryModel } from "../models/WebhookDelivery.js";
 import {
@@ -152,6 +153,7 @@ export async function revokeApiKey(request: AuthenticatedRequest, response: Resp
     { new: true },
   );
   if (!apiKey) throw new HttpError(404, "API key not found.");
+  invalidateApiKeyAuthCache(apiKey.id);
   await recordAuditLog(request, {
     action: "api_key.revoked",
     resource: "api_key",

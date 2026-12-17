@@ -23,6 +23,7 @@ const authMembershipProjection = "_id role";
 const authSessionProjection = "_id tokenId lastSeenAt mfaVerifiedAt";
 const ADMIN_MFA_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const AUTH_CONTEXT_CACHE_TTL_MS = 5_000;
+const API_KEY_LAST_USED_TOUCH_INTERVAL_MS = 60_000;
 const MAX_AUTH_CONTEXT_CACHE = 2000;
 
 type CachedJwtAuthContext = {
@@ -34,17 +35,46 @@ type CachedJwtAuthContext = {
   mfaVerifiedAt?: Date;
 };
 
+type CachedApiKeyAuthContext = {
+  expiresAt: number;
+  keyExpiresAt?: Date;
+  user: PublicUser;
+  platformRole: "user" | "support" | "super_admin";
+  organization: NonNullable<AuthenticatedRequest["organization"]>;
+  apiKey: NonNullable<AuthenticatedRequest["apiKey"]>;
+};
+
 const jwtAuthContextCache = new Map<string, CachedJwtAuthContext>();
+const apiKeyAuthContextCache = new Map<string, CachedApiKeyAuthContext>();
+const apiKeyLastTouchedAt = new Map<string, number>();
 
 export function invalidateAuthContextCache(userId?: string) {
   if (!userId) {
     jwtAuthContextCache.clear();
+    apiKeyAuthContextCache.clear();
     return;
   }
   const prefix = `${userId}:`;
   for (const key of jwtAuthContextCache.keys()) {
     if (key.startsWith(prefix)) {
       jwtAuthContextCache.delete(key);
+    }
+  }
+  for (const [key, entry] of apiKeyAuthContextCache.entries()) {
+    if (entry.user.id === userId) {
+      apiKeyAuthContextCache.delete(key);
+    }
+  }
+}
+
+export function invalidateApiKeyAuthCache(apiKeyId?: string) {
+  if (!apiKeyId) {
+    apiKeyAuthContextCache.clear();
+    return;
+  }
+  for (const [key, entry] of apiKeyAuthContextCache.entries()) {
+    if (entry.apiKey.id === apiKeyId) {
+      apiKeyAuthContextCache.delete(key);
     }
   }
 }
@@ -170,33 +200,75 @@ export async function requireAuth(
     const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice("Bearer ".length) : "";
     const apiKeyValue = String(request.headers["x-api-key"] ?? (bearer.startsWith("avp_") ? bearer : ""));
     if (apiKeyValue) {
+      const keyHash = createHash("sha256").update(apiKeyValue).digest("hex");
+      const apiKeyCacheKey = `${keyHash}:${whiteLabel?.accountId ?? ""}`;
+      const cachedApiKey = apiKeyAuthContextCache.get(apiKeyCacheKey);
+      const nowMs = Date.now();
+      if (
+        cachedApiKey &&
+        cachedApiKey.expiresAt > nowMs &&
+        (!cachedApiKey.keyExpiresAt || cachedApiKey.keyExpiresAt.getTime() > nowMs)
+      ) {
+        request.user = cachedApiKey.user;
+        request.platformRole = cachedApiKey.platformRole;
+        request.organization = cachedApiKey.organization;
+        assertBusinessDetailsComplete(request);
+        request.apiKey = cachedApiKey.apiKey;
+        const lastTouched = apiKeyLastTouchedAt.get(cachedApiKey.apiKey.id) ?? 0;
+        if (nowMs - lastTouched > API_KEY_LAST_USED_TOUCH_INTERVAL_MS) {
+          apiKeyLastTouchedAt.set(cachedApiKey.apiKey.id, nowMs);
+          void ApiKeyModel.updateOne({ _id: cachedApiKey.apiKey.id }, { lastUsedAt: new Date(nowMs) });
+        }
+        next();
+        return;
+      }
+
       const apiKey = await ApiKeyModel.findOne({
-        keyHash: createHash("sha256").update(apiKeyValue).digest("hex"),
+        keyHash,
         revokedAt: { $exists: false },
         $or: [{ expiresAt: { $exists: false } }, { expiresAt: { $gt: new Date() } }],
-      }).select("_id orgId createdBy scopes workspaceAccess");
+      })
+        .select("_id orgId createdBy scopes workspaceAccess expiresAt")
+        .lean();
       if (!apiKey) throw new HttpError(401, "Invalid or expired API key.");
       const [user, organization, membership] = await Promise.all([
         UserModel.findById(apiKey.createdBy).select(authUserProjection),
-        OrganizationModel.findById(apiKey.orgId).select(authOrganizationProjection),
+        OrganizationModel.findById(apiKey.orgId).select(authOrganizationProjection).lean(),
         OrganizationMemberModel.findOne({ orgId: apiKey.orgId, userId: apiKey.createdBy })
-          .select(authMembershipProjection),
+          .select(authMembershipProjection)
+          .lean(),
       ]);
       if (!user || !organization || !membership) throw new HttpError(401, "API key owner is no longer active.");
       await assertOrganizationActive(organization, whiteLabel);
+      const resolvedApiKeyId = String(apiKey._id);
       request.user = toPublicUser(user);
       request.platformRole = effectivePlatformRole(request.user);
       request.organization = requestOrganization(organization, membership.role);
       assertBusinessDetailsComplete(request);
       request.apiKey = {
-        id: apiKey.id,
+        id: resolvedApiKeyId,
         scopes: apiKey.scopes as ApiKeyScope[],
         workspaceAccess: apiKey.workspaceAccess === "connected-digitalbot"
-          || apiKey.id === (process.env.DIGITALBOT_GATEWAY_API_KEY_ID?.trim() || "6a64516918b9b7b36da73391")
+          || resolvedApiKeyId === (process.env.DIGITALBOT_GATEWAY_API_KEY_ID?.trim() || "6a64516918b9b7b36da73391")
           ? "connected-digitalbot"
           : "own",
       };
-      void ApiKeyModel.updateOne({ _id: apiKey._id }, { lastUsedAt: new Date() });
+      if (apiKeyAuthContextCache.size >= MAX_AUTH_CONTEXT_CACHE) {
+        apiKeyAuthContextCache.clear();
+      }
+      apiKeyAuthContextCache.set(apiKeyCacheKey, {
+        expiresAt: nowMs + AUTH_CONTEXT_CACHE_TTL_MS,
+        keyExpiresAt: apiKey.expiresAt ?? undefined,
+        user: request.user,
+        platformRole: request.platformRole,
+        organization: request.organization,
+        apiKey: request.apiKey,
+      });
+      const lastTouched = apiKeyLastTouchedAt.get(resolvedApiKeyId) ?? 0;
+      if (nowMs - lastTouched > API_KEY_LAST_USED_TOUCH_INTERVAL_MS) {
+        apiKeyLastTouchedAt.set(resolvedApiKeyId, nowMs);
+        void ApiKeyModel.updateOne({ _id: apiKey._id }, { lastUsedAt: new Date(nowMs) });
+      }
       next();
       return;
     }
