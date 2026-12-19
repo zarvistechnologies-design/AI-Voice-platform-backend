@@ -35,6 +35,7 @@ import {
   getWhatsAppMessages,
   proxyWhatsAppMedia,
   sendWhatsAppChatMessage,
+  setAllWhatsAppConversationsMode,
   toggleWhatsAppConversationMode,
   triggerWhatsAppConversationIntegration,
   callWhatsAppConversationContact,
@@ -109,6 +110,7 @@ whatsappRouter.get("/media/:mediaId", asyncHandler(proxyWhatsAppMedia));
 whatsappRouter.get("/conversations", asyncHandler(listWhatsAppConversations));
 whatsappRouter.get("/conversations/:conversationId/messages", asyncHandler(getWhatsAppMessages));
 whatsappRouter.post("/conversations/:conversationId/messages", requireWhiteLabelWriteAccess, asyncHandler(sendWhatsAppChatMessage));
+whatsappRouter.put("/conversations/mode-all", requireWhiteLabelWriteAccess, asyncHandler(setAllWhatsAppConversationsMode));
 whatsappRouter.put("/conversations/:conversationId/mode", requireWhiteLabelWriteAccess, asyncHandler(toggleWhatsAppConversationMode));
 whatsappRouter.post("/conversations/:conversationId/integration-action", requireWhiteLabelWriteAccess, asyncHandler(triggerWhatsAppConversationIntegration));
 whatsappRouter.post("/conversations/:conversationId/call", requireWhiteLabelWriteAccess, asyncHandler(callWhatsAppConversationContact));

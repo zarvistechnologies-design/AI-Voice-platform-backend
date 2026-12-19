@@ -320,6 +320,8 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
           const isNewConversation = !conversation;
 
           if (!conversation) {
+            const wsConfig = await WhatsAppAgentConfigModel.findOne({ ownerId }).select("defaultConversationMode").lean();
+            const initialMode = wsConfig?.defaultConversationMode === "human" ? "human" : "ai";
             conversation = await WhatsAppConversationModel.create({
               ownerId,
               contactPhone: from,
@@ -330,7 +332,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
               lastMessageTimestamp: new Date(),
               unreadCount: 1,
               status: "open",
-              mode: "ai",
+              mode: initialMode,
               tags: ["Inbound"],
             });
           } else {
@@ -709,7 +711,9 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
           // ----------------------------------------------------
           // A deliberate keyword can start an active flow even after a chat was
           // handed to a human. Ordinary messages must still respect human mode.
-          const humanModeKeywordFlow = conversation.mode === "human" && !optedOut && !optedIn && accessToken && phoneNumberId
+          const workspaceAgentConfig = await WhatsAppAgentConfigModel.findOne({ ownerId }).select("defaultConversationMode").lean();
+          const isWorkspaceHumanMode = workspaceAgentConfig?.defaultConversationMode === "human";
+          const humanModeKeywordFlow = !isWorkspaceHumanMode && conversation.mode === "human" && !optedOut && !optedIn && accessToken && phoneNumberId
             ? (await WhatsAppFlowModel.find({
                 ownerId,
                 status: "active",

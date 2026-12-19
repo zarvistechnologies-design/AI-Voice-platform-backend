@@ -156,6 +156,7 @@ const whatsAppConversationSchema = new Schema(
     unreadCount: { type: Number, default: 0 },
     status: { type: String, enum: ["open", "resolved"], default: "open" },
     mode: { type: String, enum: ["ai", "human"], default: "ai" },
+    humanPauseUntil: { type: Date, default: null },
     assignedAgentId: { type: String, default: "" },
     tags: [{ type: String }],
     activeFlowId: { type: String, default: "" },
@@ -321,6 +322,7 @@ const whatsAppAgentConfigSchema = new Schema(
     voiceAgentId: { type: String, default: "" },
     enabled: { type: Boolean, default: true },
     autoReply: { type: Boolean, default: true },
+    defaultConversationMode: { type: String, enum: ["ai", "human"], default: "ai" },
     welcomeMessage: { type: String, default: "Hello! How can I assist you today?" },
     fallbackMessage: {
       type: String,

@@ -978,8 +978,15 @@ export async function listWhatsAppConversations(request: AuthenticatedRequest, r
     await WhatsAppConversationModel.deleteOne({ _id: legacyConversation._id, ownerId });
   }
 
-  const conversations = await WhatsAppConversationModel.find({ ownerId }).sort({ lastMessageTimestamp: -1 });
-  response.status(200).json({ ok: true, conversations });
+  const [conversations, agentConfig] = await Promise.all([
+    WhatsAppConversationModel.find({ ownerId }).sort({ lastMessageTimestamp: -1 }),
+    WhatsAppAgentConfigModel.findOne({ ownerId }).select("defaultConversationMode pauseAiOnMobileReply mobileReplyPauseMinutes").lean(),
+  ]);
+  response.status(200).json({
+    ok: true,
+    conversations,
+    defaultConversationMode: agentConfig?.defaultConversationMode === "human" ? "human" : "ai",
+  });
 }
 
 export async function getWhatsAppMessages(request: AuthenticatedRequest, response: Response) {
@@ -1078,6 +1085,23 @@ export async function sendWhatsAppChatMessage(request: AuthenticatedRequest, res
   conversation.lastMessageTimestamp = new Date();
   await conversation.save();
 
+  // A teammate's manual reply is a workspace-wide takeover: pause AI for every
+  // existing conversation and keep new conversations in human mode as well.
+  await Promise.all([
+    WhatsAppAgentConfigModel.findOneAndUpdate(
+      { ownerId },
+      {
+        $set: { defaultConversationMode: "human" },
+        $setOnInsert: { ownerId, name: "Vozon WhatsApp Assistant" },
+      },
+      { upsert: true },
+    ),
+    WhatsAppConversationModel.updateMany(
+      { ownerId },
+      { $set: { mode: "human", humanPauseUntil: null } },
+    ),
+  ]);
+
   response.status(201).json({ ok: true, message });
 }
 
@@ -1088,11 +1112,38 @@ export async function toggleWhatsAppConversationMode(request: AuthenticatedReque
 
   const conversation = await WhatsAppConversationModel.findOneAndUpdate(
     { _id: conversationId, ownerId },
-    { $set: { mode: mode === "human" ? "human" : "ai" } },
+    { $set: { mode: mode === "human" ? "human" : "ai", humanPauseUntil: null } },
     { new: true },
   );
 
   response.status(200).json({ ok: true, conversation });
+}
+
+export async function setAllWhatsAppConversationsMode(request: AuthenticatedRequest, response: Response) {
+  const ownerId = orgId(request);
+  const nextMode = request.body?.mode === "human" ? "human" : "ai";
+
+  await WhatsAppAgentConfigModel.findOneAndUpdate(
+    { ownerId },
+    {
+      $set: { defaultConversationMode: nextMode },
+      $setOnInsert: { ownerId, name: "Vozon WhatsApp Assistant" },
+    },
+    { upsert: true, new: true },
+  );
+
+  const updateResult = await WhatsAppConversationModel.updateMany(
+    { ownerId },
+    { $set: { mode: nextMode, humanPauseUntil: null } },
+  );
+
+  const conversations = await WhatsAppConversationModel.find({ ownerId }).sort({ lastMessageTimestamp: -1 });
+  response.status(200).json({
+    ok: true,
+    defaultConversationMode: nextMode,
+    updatedCount: updateResult.modifiedCount,
+    conversations,
+  });
 }
 
 export async function triggerWhatsAppConversationIntegration(request: AuthenticatedRequest, response: Response) {
