@@ -5,6 +5,7 @@ import { HttpError } from "../utils/httpError.js";
 import { assertSafePublicUrl } from "../utils/safePublicUrl.js";
 import { decryptSecret } from "../utils/secretCrypto.js";
 import { cleanPhoneNumber, sendWhatsAppMessage } from "./whatsappService.js";
+import { analyzeSingleWhatsAppConversation } from "./leadAnalyzerService.js";
 import { fetchEcommerceCatalog, lookupEcommerceOrder } from "./ecommerceIntegrationService.js";
 import {
   buildWhatsAppSendOptionsForMessage,
@@ -1347,6 +1348,12 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     }
                     void WhatsAppFlowModel.updateOne({ _id: matchedFlow._id }, { $inc: incStats }).catch(() => undefined);
                   }
+                  const lastAnalyzedAt = conversation.leadAnalysis?.analyzedAt
+                    ? new Date(conversation.leadAnalysis.analyzedAt).getTime()
+                    : 0;
+                  if (!awaitingNextReplyNodeId || !lastAnalyzedAt || Date.now() - lastAnalyzedAt > 45_000) {
+                    void analyzeSingleWhatsAppConversation(ownerId, String(conversation._id)).catch(() => undefined);
+                  }
                   continue;
                 }
 
@@ -1482,6 +1489,12 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
             } catch (aiErr) {
               console.warn("[WhatsApp Webhook] Automated AI reply error:", aiErr);
             }
+          }
+          const lastWaAnalyzedAt = conversation.leadAnalysis?.analyzedAt
+            ? new Date(conversation.leadAnalysis.analyzedAt).getTime()
+            : 0;
+          if (!lastWaAnalyzedAt || Date.now() - lastWaAnalyzedAt > 45_000) {
+            void analyzeSingleWhatsAppConversation(ownerId, String(conversation._id)).catch(() => undefined);
           }
         }
       }

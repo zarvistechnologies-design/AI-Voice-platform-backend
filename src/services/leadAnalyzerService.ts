@@ -1,6 +1,14 @@
+import { Types } from "mongoose";
 import { env } from "../config/env.js";
 import { CallDetailRecordModel } from "../models/CallDetailRecord.js";
 import { VoiceAgentModel } from "../models/VoiceAgent.js";
+import {
+  WhatsAppAgentConfigModel,
+  WhatsAppAppointmentReminderModel,
+  WhatsAppConversationModel,
+  WhatsAppFormSubmissionModel,
+  WhatsAppMessageModel,
+} from "../models/WhatsAppEntities.js";
 import { HttpError } from "../utils/httpError.js";
 
 export type LeadTemperature = "hot" | "warm" | "cold";
@@ -435,5 +443,321 @@ export async function analyzeAgentCalls(
     analyzedCount,
     failedCount,
     totalMatched: calls.length,
+  };
+}
+
+export const DEFAULT_WHATSAPP_LEAD_ANALYZER_PROMPT = `Analyze this WhatsApp conversation (including any flow selections, forms, or booked appointments) and classify the contact as a Hot, Warm, or Cold lead:
+- Hot Lead (score 75-100): Contact booked or requested an appointment, confirmed a date/time slot, asked to proceed with purchase/visit/onboarding, or requested a payment link/callback soon.
+- Warm Lead (score 40-74): Contact asked about pricing, fees, location, services, or brochures, engaged in multi-turn Q&A, or asked to follow up later.
+- Cold Lead (score 0-39): Contact declined, opted out (STOP), is unrelated, or sent only a brief greeting with no follow-up or intent.
+
+Extract any factual details shared or booked (for example: caller_name, interest, appointment_booked, appointment_date, appointment_slot, budget, location, preferred_date, next_step). Only extract details stated or confirmed in the conversation or booking record.`;
+
+function phoneVariantsFor(phone: string): string[] {
+  const trimmed = String(phone || "").trim();
+  const digits = trimmed.replace(/\D/g, "");
+  const list = new Set<string>();
+  if (trimmed) list.add(trimmed);
+  if (digits) {
+    list.add(digits);
+    list.add(`+${digits}`);
+  }
+  return [...list];
+}
+
+function formatAppointmentIstDate(dateValue?: Date | string | null): string {
+  if (!dateValue) return "";
+  try {
+    return new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      dateStyle: "medium",
+    }).format(new Date(dateValue));
+  } catch {
+    return "";
+  }
+}
+
+export type WhatsAppConversationContextPack = {
+  channelLabel: string;
+  transcript: Array<{ role: "user" | "assistant"; text: string; timestamp?: string }>;
+  analysisInput: string;
+  deterministicDetails: Record<string, unknown>;
+  messageCount: number;
+  hasInbound: boolean;
+  hasAppointment: boolean;
+  hasForm: boolean;
+};
+
+export async function buildWhatsAppConversationContextPack(
+  ownerId: string,
+  conversation: {
+    _id: unknown;
+    contactPhone?: string;
+    contactName?: string;
+    activeFlowId?: string;
+    activeFlowContext?: unknown;
+    assignedAgentId?: string;
+    tags?: string[];
+  },
+): Promise<WhatsAppConversationContextPack> {
+  const convId = new Types.ObjectId(String(conversation._id));
+  const phoneVariants = phoneVariantsFor(conversation.contactPhone || "");
+
+  const [msgs, reminders, forms] = await Promise.all([
+    WhatsAppMessageModel.find({ ownerId, conversationId: convId })
+      .sort({ createdAt: 1 })
+      .limit(80)
+      .select("direction senderPhone content type createdAt campaignId")
+      .lean(),
+    WhatsAppAppointmentReminderModel.find({
+      ownerId,
+      $or: [
+        { conversationId: convId },
+        ...(phoneVariants.length ? [{ contactPhone: { $in: phoneVariants } }] : []),
+      ],
+    })
+      .sort({ createdAt: -1 })
+      .limit(3)
+      .lean(),
+    phoneVariants.length
+      ? WhatsAppFormSubmissionModel.find({ ownerId, contactPhone: { $in: phoneVariants } })
+        .sort({ submittedAt: -1 })
+        .limit(3)
+        .lean()
+      : Promise.resolve([]),
+  ]);
+
+  const transcript = msgs
+    .map((m) => ({
+      role: (m.direction === "inbound" ? "user" : "assistant") as "user" | "assistant",
+      text: String(m.content || "").trim(),
+      timestamp: m.createdAt ? new Date(m.createdAt).toISOString() : undefined,
+    }))
+    .filter((m) => m.text && m.text !== "[Interactive response]");
+
+  const flowCtx = (conversation.activeFlowContext &&
+    typeof conversation.activeFlowContext === "object" &&
+    !Array.isArray(conversation.activeFlowContext))
+    ? (conversation.activeFlowContext as Record<string, unknown>)
+    : {};
+
+  const hasAppointment = reminders.length > 0;
+  const hasForm = forms.length > 0;
+  const hasAd = Boolean(String(flowCtx.adHeadline || flowCtx.adSourceId || "").trim());
+  const usedFlow = Boolean(conversation.activeFlowId) || msgs.some((m) => String(m.senderPhone || "").includes("Flow"));
+  const usedChatbot = Boolean(conversation.assignedAgentId) || msgs.some((m) => {
+    const sender = String(m.senderPhone || "");
+    return m.direction === "outbound" && sender && !sender.includes("Mobile App") && !sender.includes("Flow") && sender !== "Agent";
+  });
+  const usedAutomation = msgs.some((m) => Boolean(m.campaignId) || String(m.senderPhone || "").includes("Automation"));
+
+  const channelLabel = hasAppointment
+    ? "WhatsApp Appointment"
+    : hasForm
+      ? "WhatsApp Form"
+      : hasAd
+        ? "WhatsApp Ad"
+        : usedFlow
+          ? "WhatsApp Flow"
+          : usedChatbot
+            ? "WhatsApp Chatbot"
+            : usedAutomation
+              ? "WhatsApp Automation"
+              : "WhatsApp Chat";
+
+  const deterministicDetails: Record<string, unknown> = {
+    whatsapp_source: channelLabel,
+  };
+
+  const flowName = String(flowCtx.patient_name || flowCtx.name || flowCtx.customer_name || "").trim();
+  const reminderName = String(reminders[0]?.contactName || "").trim();
+  const rawContactName = String(conversation.contactName || "").trim();
+  const cleanContactName =
+    reminderName ||
+    flowName ||
+    (rawContactName && !/^(customer|whatsapp customer)$/i.test(rawContactName) ? rawContactName : "");
+  if (cleanContactName) deterministicDetails.caller_name = cleanContactName;
+
+  if (reminders[0]) {
+    deterministicDetails.appointment_booked = "Yes";
+    const istDate = formatAppointmentIstDate(reminders[0].appointmentAt);
+    if (istDate) deterministicDetails.appointment_date = istDate;
+    if (reminders[0].slotLabel) deterministicDetails.appointment_slot = reminders[0].slotLabel;
+  }
+  if (flowCtx.adHeadline) {
+    deterministicDetails.ad_campaign = String(flowCtx.adHeadline).slice(0, 160);
+  }
+
+  const flowFacts: string[] = [];
+  for (const [k, v] of Object.entries(flowCtx)) {
+    if (!v || k.startsWith("_") || k.endsWith("_id") || k === "adSourceId" || k === "ctwaClid") continue;
+    const textVal = String(v).trim();
+    if (!textVal || /^(hi|ok)$/i.test(textVal)) continue;
+    flowFacts.push(`${k}: ${textVal}`);
+  }
+  for (const formSub of forms) {
+    const dataObj = formSub.data && typeof formSub.data === "object" ? (formSub.data as Record<string, unknown>) : {};
+    for (const [k, v] of Object.entries(dataObj)) {
+      if (v !== null && v !== undefined && String(v).trim()) {
+        flowFacts.push(`form_${k}: ${String(v).trim()}`);
+      }
+    }
+  }
+
+  const contextNotes: string[] = [];
+  if (reminders[0]) {
+    contextNotes.push(
+      `user: [CONFIRMED APPOINTMENT BOOKED] Name: ${cleanContactName || "Customer"}, Date: ${deterministicDetails.appointment_date || reminders[0].appointmentAt}, Slot: ${reminders[0].slotLabel || "Scheduled"}`,
+    );
+  }
+  if (flowFacts.length > 0) {
+    contextNotes.push(`user: [WHATSAPP FLOW/FORM INPUTS] ${flowFacts.join(" | ")}`);
+  }
+
+  const analysisInput = [
+    ...transcript.map((item) => `${item.role}: ${item.text}`),
+    ...contextNotes,
+  ].join("\n");
+
+  return {
+    channelLabel,
+    transcript,
+    analysisInput,
+    deterministicDetails,
+    messageCount: msgs.length,
+    hasInbound: msgs.some((m) => m.direction === "inbound"),
+    hasAppointment,
+    hasForm,
+  };
+}
+
+export async function analyzeSingleWhatsAppConversation(
+  ownerId: string,
+  conversationId: string,
+  customPrompt?: string,
+) {
+  const conv = await WhatsAppConversationModel.findOne({ _id: conversationId, ownerId }).lean();
+  if (!conv) return null;
+
+  const [pack, waConfig] = await Promise.all([
+    buildWhatsAppConversationContextPack(ownerId, conv),
+    WhatsAppAgentConfigModel.findOne({ ownerId }).select("leadAnalyzer").lean(),
+  ]);
+
+  if (!pack.analysisInput.trim() || (!pack.hasInbound && !pack.hasAppointment && !pack.hasForm)) {
+    return null;
+  }
+
+  const effectivePrompt =
+    (customPrompt ?? waConfig?.leadAnalyzer?.systemPrompt ?? "").trim() ||
+    DEFAULT_WHATSAPP_LEAD_ANALYZER_PROMPT;
+
+  try {
+    const result = await analyzeCallLead(pack.analysisInput, effectivePrompt);
+    const mergedDetails = {
+      ...result.extractedDetails,
+      ...pack.deterministicDetails,
+    };
+    const finalTemp = pack.hasAppointment && result.temperature !== "hot" ? "hot" : result.temperature;
+    const finalScore = pack.hasAppointment && result.score < 85 ? 90 : result.score;
+
+    const leadAnalysis = {
+      temperature: finalTemp,
+      score: finalScore,
+      summary: result.summary,
+      reason: pack.hasAppointment && result.temperature !== "hot"
+        ? `Confirmed WhatsApp appointment booked (${pack.deterministicDetails.appointment_date || ""} ${pack.deterministicDetails.appointment_slot || ""}).`.trim()
+        : result.reason,
+      extractedDetails: mergedDetails,
+      promptSnapshot: effectivePrompt.slice(0, 1000),
+      status: "completed" as const,
+      error: "",
+      analyzedAt: new Date(),
+    };
+
+    await WhatsAppConversationModel.updateOne(
+      { _id: conv._id, ownerId },
+      { $set: { leadAnalysis } },
+    );
+    return leadAnalysis;
+  } catch (error) {
+    await WhatsAppConversationModel.updateOne(
+      { _id: conv._id, ownerId },
+      {
+        $set: {
+          "leadAnalysis.status": "failed",
+          "leadAnalysis.error": error instanceof Error ? error.message : String(error),
+          "leadAnalysis.analyzedAt": new Date(),
+        },
+      },
+    );
+    throw error;
+  }
+}
+
+export async function analyzeWhatsAppConversations(
+  ownerId: string,
+  options: {
+    systemPrompt?: string;
+    reanalyzeAll?: boolean;
+    conversationId?: string;
+    limit?: number;
+  } = {},
+) {
+  const waConfig = await WhatsAppAgentConfigModel.findOne({ ownerId }).select("leadAnalyzer").lean();
+  const effectivePrompt =
+    (options.systemPrompt ?? waConfig?.leadAnalyzer?.systemPrompt ?? "").trim() ||
+    DEFAULT_WHATSAPP_LEAD_ANALYZER_PROMPT;
+
+  const limit = Math.min(200, Math.max(1, Number(options.limit ?? 100)));
+
+  let convQuery: Record<string, unknown>;
+  if (options.conversationId) {
+    convQuery = { _id: options.conversationId, ownerId };
+  } else {
+    const [inboundConvIds, reminderConvIds] = await Promise.all([
+      WhatsAppMessageModel.distinct("conversationId", { ownerId, direction: "inbound" }),
+      WhatsAppAppointmentReminderModel.distinct("conversationId", { ownerId }),
+    ]);
+    const eligibleIds = Array.from(new Set([...inboundConvIds, ...reminderConvIds].filter(Boolean)));
+    convQuery = {
+      ownerId,
+      $or: [
+        ...(eligibleIds.length ? [{ _id: { $in: eligibleIds } }] : []),
+        { activeFlowId: { $nin: ["", null] } },
+      ],
+      ...(options.reanalyzeAll ? {} : { "leadAnalysis.status": { $ne: "completed" } }),
+    };
+  }
+
+  const conversations = await WhatsAppConversationModel.find(convQuery)
+    .sort({ lastMessageTimestamp: -1 })
+    .limit(limit)
+    .select("_id")
+    .lean();
+
+  let analyzedCount = 0;
+  let failedCount = 0;
+  const concurrency = 4;
+
+  for (let i = 0; i < conversations.length; i += concurrency) {
+    const batch = conversations.slice(i, i + concurrency);
+    await Promise.all(
+      batch.map(async (conv) => {
+        try {
+          const res = await analyzeSingleWhatsAppConversation(ownerId, String(conv._id), effectivePrompt);
+          if (res) analyzedCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+      }),
+    );
+  }
+
+  return {
+    agentId: "whatsapp:all",
+    analyzedCount,
+    failedCount,
+    totalMatched: conversations.length,
   };
 }

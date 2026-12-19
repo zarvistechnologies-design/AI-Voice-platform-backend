@@ -165,11 +165,23 @@ const whatsAppConversationSchema = new Schema(
     flowResumeAt: { type: Date, default: null, index: true },
     flowWaitCancelOnReply: { type: Boolean, default: true },
     inactivityFollowUpSentAt: { type: Date, default: null, index: true },
+    leadAnalysis: {
+      temperature: { type: String, enum: ["hot", "warm", "cold", ""], default: "" },
+      score: { type: Number, default: null },
+      summary: { type: String, default: "" },
+      reason: { type: String, default: "" },
+      extractedDetails: { type: Schema.Types.Mixed, default: {} },
+      promptSnapshot: { type: String, default: "" },
+      status: { type: String, enum: ["", "pending", "completed", "skipped", "failed"], default: "" },
+      error: { type: String, default: "" },
+      analyzedAt: { type: Date, default: null },
+    },
   },
   { timestamps: true },
 );
 whatsAppConversationSchema.index({ ownerId: 1, contactPhone: 1, recipientPhoneNumberId: 1 });
 whatsAppConversationSchema.index({ ownerId: 1, lastMessageTimestamp: -1 });
+whatsAppConversationSchema.index({ ownerId: 1, "leadAnalysis.status": 1, lastMessageTimestamp: -1 });
 
 export type WhatsAppConversation = InferSchemaType<typeof whatsAppConversationSchema>;
 export const WhatsAppConversationModel = model<WhatsAppConversation>(
@@ -340,6 +352,10 @@ const whatsAppAgentConfigSchema = new Schema(
     adminDispatchPhones: [{ type: String }],
     adminDispatchAutomationId: { type: String, default: "" },
     adminDispatchMaxBatch: { type: Number, default: 200 },
+    leadAnalyzer: {
+      enabled: { type: Boolean, default: true },
+      systemPrompt: { type: String, default: "" },
+    },
   },
   { timestamps: true },
 );
