@@ -9,6 +9,17 @@ import { OrganizationModel } from "../models/Organization.js";
 import { VoiceAgentModel } from "../models/VoiceAgent.js";
 import { HttpError } from "../utils/httpError.js";
 
+const WORKSPACE_CONNECTION_CACHE_TTL_MS = 5_000;
+const MAX_WORKSPACE_CONNECTION_CACHE = 1000;
+const workspaceConnectionCache = new Map<
+  string,
+  {
+    expiresAt: number;
+    ownerId: string;
+    organization?: { id: string; name: string; slug: string };
+  }
+>();
+
 function pathId(path: string, resource: "campaigns" | "calls" | "call-logs" | "agents") {
   const match = path.match(new RegExp(`^/${resource}/([a-fA-F0-9]{24})(?:/|$)`));
   return match?.[1] ?? "";
@@ -65,6 +76,26 @@ export async function resolveConnectedDigitalBotWorkspace(
         return;
       }
     }
+    const connCacheKey = `${target.ownerId}:${target.agentId}`;
+    const cachedConn = workspaceConnectionCache.get(connCacheKey);
+    if (cachedConn && cachedConn.expiresAt > Date.now()) {
+      if (cachedConn.ownerId === request.organization.id) {
+        next();
+        return;
+      }
+      if (cachedConn.organization) {
+        request.organization = {
+          ...request.organization,
+          id: cachedConn.organization.id,
+          name: cachedConn.organization.name,
+          slug: cachedConn.organization.slug,
+          role: "member",
+        };
+        next();
+        return;
+      }
+    }
+
     const connection = await DigitalBotAgentConnectionModel.findOne({
       ...(target.ownerId ? { ownerId: target.ownerId } : {}),
       targetAgentId: target.agentId,
@@ -72,6 +103,11 @@ export async function resolveConnectedDigitalBotWorkspace(
     }).select("ownerId").lean();
     if (!connection) throw new HttpError(403, "This Vozon agent is not connected to a DigitalBot workspace.");
     if (connection.ownerId === request.organization.id) {
+      if (workspaceConnectionCache.size >= MAX_WORKSPACE_CONNECTION_CACHE) workspaceConnectionCache.clear();
+      workspaceConnectionCache.set(connCacheKey, {
+        expiresAt: Date.now() + WORKSPACE_CONNECTION_CACHE_TTL_MS,
+        ownerId: connection.ownerId,
+      });
       next();
       return;
     }
@@ -81,11 +117,22 @@ export async function resolveConnectedDigitalBotWorkspace(
     if (!organization || organization.lifecycleStatus === "suspended" || organization.lifecycleStatus === "archived") {
       throw new HttpError(403, "The connected Vozon workspace is not active.");
     }
-    request.organization = {
-      ...request.organization,
+    const resolvedOrg = {
       id: String(organization._id),
       name: organization.name,
       slug: organization.slug,
+    };
+    if (workspaceConnectionCache.size >= MAX_WORKSPACE_CONNECTION_CACHE) workspaceConnectionCache.clear();
+    workspaceConnectionCache.set(connCacheKey, {
+      expiresAt: Date.now() + WORKSPACE_CONNECTION_CACHE_TTL_MS,
+      ownerId: connection.ownerId,
+      organization: resolvedOrg,
+    });
+    request.organization = {
+      ...request.organization,
+      id: resolvedOrg.id,
+      name: resolvedOrg.name,
+      slug: resolvedOrg.slug,
       role: "member",
     };
     next();

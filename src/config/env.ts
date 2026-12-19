@@ -398,7 +398,7 @@ export const env = {
   contactEmail: process.env.CONTACT_EMAIL?.trim() || "hello@vozon.ai",
   requireEmailVerification:
     process.env.REQUIRE_EMAIL_VERIFICATION === "true" || process.env.NODE_ENV === "production",
-  enablePostCallAiAnalysis: process.env.ENABLE_POST_CALL_AI_ANALYSIS === "true",
+  enablePostCallAiAnalysis: process.env.ENABLE_POST_CALL_AI_ANALYSIS !== "false",
   costRates: {
     telephonyPerMinute: Number(process.env.COST_TELEPHONY_PER_MINUTE ?? 0),
     inrPerUsd: Number(process.env.COST_INR_PER_USD ?? 96.5),

@@ -1,6 +1,7 @@
 import type { Response } from "express";
 
 import type { AuthenticatedRequest } from "../middleware/auth.js";
+import { invalidateDashboardCache } from "../services/dashboardCacheService.js";
 import { KnowledgeSourceModel, type KnowledgeSourceDocument } from "../models/KnowledgeSource.js";
 import { KnowledgeChunkModel } from "../models/KnowledgeChunk.js";
 import { VoiceAgentModel, type VoiceAgentDocument } from "../models/VoiceAgent.js";
@@ -76,6 +77,7 @@ async function refreshSourceCount(agent: VoiceAgentDocument) {
   if (agent.knowledgeSourceCount !== count) {
     agent.knowledgeSourceCount = count;
     await agent.save();
+    await invalidateDashboardCache(agent.ownerId);
   }
   return count;
 }

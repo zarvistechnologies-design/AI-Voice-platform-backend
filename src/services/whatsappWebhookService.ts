@@ -5,6 +5,7 @@ import { HttpError } from "../utils/httpError.js";
 import { assertSafePublicUrl } from "../utils/safePublicUrl.js";
 import { decryptSecret } from "../utils/secretCrypto.js";
 import { cleanPhoneNumber, sendWhatsAppMessage } from "./whatsappService.js";
+import { analyzeSingleWhatsAppConversation } from "./leadAnalyzerService.js";
 import { fetchEcommerceCatalog, lookupEcommerceOrder } from "./ecommerceIntegrationService.js";
 import {
   buildWhatsAppSendOptionsForMessage,
@@ -327,6 +328,10 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
           const isNewConversation = !conversation;
 
           if (!conversation) {
+            const wsConfig = await WhatsAppAgentConfigModel.findOne({ ownerId })
+              .select("defaultConversationMode")
+              .lean();
+            const initialMode = wsConfig?.defaultConversationMode === "human" ? "human" : "ai";
             conversation = await WhatsAppConversationModel.create({
               ownerId,
               contactPhone: from,
@@ -337,7 +342,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
               lastMessageTimestamp: new Date(),
               unreadCount: 1,
               status: "open",
-              mode: "ai",
+              mode: initialMode,
               tags: ["Inbound"],
             });
           } else {
@@ -718,8 +723,56 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
           // 4. Automated AI Auto-Reply & Keyword Flow Routing
           // ----------------------------------------------------
           // A deliberate keyword can start an active flow even after a chat was
-          // handed to a human. Ordinary messages must still respect human mode.
-          const humanModeKeywordFlow = conversation.mode === "human" && !optedOut && !optedIn && accessToken && phoneNumberId
+          // handed to a human, and active flow button/form steps resume during
+          // temporary Coexistence mobile cooldown — unless Global Human Mode is active.
+          const isWorkspaceHumanMode = sharedAgentConfigDoc?.defaultConversationMode === "human";
+
+          if (
+            !isWorkspaceHumanMode &&
+            conversation.mode === "human" &&
+            conversation.humanPauseUntil &&
+            new Date(conversation.humanPauseUntil).getTime() <= Date.now()
+          ) {
+            conversation.mode = "ai";
+            conversation.humanPauseUntil = null;
+            await conversation.save();
+          }
+
+          const isMobileCooldownActive =
+            !isWorkspaceHumanMode &&
+            conversation.mode === "human" &&
+            Boolean(conversation.humanPauseUntil && new Date(conversation.humanPauseUntil).getTime() > Date.now());
+
+          const isInteractiveFlowInput = Boolean(
+            msg.type === "interactive" &&
+            (msg.interactive?.button_reply?.id || msg.interactive?.list_reply?.id || msg.interactive?.nfm_reply),
+          );
+
+          let cooldownResumeFlow = null;
+          if (
+            isMobileCooldownActive &&
+            !optedOut &&
+            !optedIn &&
+            accessToken &&
+            phoneNumberId &&
+            conversation.activeFlowId &&
+            conversation.activeFlowNodeId
+          ) {
+            const candidateFlow = await WhatsAppFlowModel.findOne({
+              _id: conversation.activeFlowId,
+              ownerId,
+              status: "active",
+              $or: [{ phoneNumberId: "" }, { phoneNumberId }, { phoneNumberId: { $exists: false } }],
+            });
+            const awaitingNode = (candidateFlow?.nodes as WhatsAppFlowNodeData[] | undefined)?.find(
+              (n) => n.id === conversation.activeFlowNodeId,
+            );
+            if (candidateFlow && awaitingNode && (isInteractiveFlowInput || awaitingNode.type === "form")) {
+              cooldownResumeFlow = candidateFlow;
+            }
+          }
+
+          const humanModeKeywordFlow = !isWorkspaceHumanMode && !cooldownResumeFlow && conversation.mode === "human" && !optedOut && !optedIn && accessToken && phoneNumberId
             ? (await WhatsAppFlowModel.find({
                 ownerId,
                 status: "active",
@@ -731,7 +784,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                 .filter(Boolean)
                 .some((keyword) => content.toLowerCase().includes(keyword)))
             : undefined;
-          if ((conversation.mode === "ai" || humanModeKeywordFlow) && accessToken && phoneNumberId) {
+          if ((conversation.mode === "ai" || humanModeKeywordFlow || cooldownResumeFlow) && accessToken && phoneNumberId) {
             try {
               const agentConfig = sharedAgentConfigDoc;
               const [liveCustomAgents, activeFlows] = await Promise.all([
@@ -797,7 +850,7 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
               const aiAutoReplyEnabled = masterEnabled && effectiveAutoReply && Boolean(activeCustomAgent || agentConfig);
               const hasPreviewFlow = Boolean(conversation.activeFlowId &&
                 (conversation.activeFlowContext as Record<string, string> | undefined)?._previewFlow === "true");
-              const hasActiveVisualFlow = !aiAutoReplyEnabled && (hasPreviewFlow || activeFlows.length > 0);
+              const hasActiveVisualFlow = !aiAutoReplyEnabled && (Boolean(cooldownResumeFlow) || hasPreviewFlow || activeFlows.length > 0);
 
               if (aiAutoReplyEnabled || hasActiveVisualFlow) {
                 // 4a. Check for Human Handover Transfer Keywords
@@ -897,32 +950,34 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     })
                   : null;
                 const resumedFlow = !humanModeKeywordFlow && conversation.activeFlowId
-                  ? activeFlows.find((f) => String(f._id) === conversation.activeFlowId) || previewFlow || undefined
+                  ? cooldownResumeFlow || activeFlows.find((f) => String(f._id) === conversation.activeFlowId) || previewFlow || undefined
                   : undefined;
                 const matchedFlow =
                   humanModeKeywordFlow ||
                   resumedFlow ||
-                  activeFlows.find((flow) => {
-                    if (flow.phoneNumberId && flow.phoneNumberId !== phoneNumberId) return false;
-                    if (flow.triggerType === "ctwa_ad") {
-                      if (!hasCtwaReferral) return false;
-                      const adFilter = String(flow.triggerKeyword || "").trim().toLowerCase();
-                      if (!adFilter) return true;
-                      return (
-                        referralAdId.toLowerCase().includes(adFilter) ||
-                        referralHeadline.toLowerCase().includes(adFilter) ||
-                        lowerContent.includes(adFilter)
-                      );
-                    }
-                    if (flow.triggerType === "any_message") return true;
-                    if (flow.triggerType === "new_contact" && isNewConversation) return true;
-                    if (!flow.triggerKeyword) return false;
-                    const keywords = String(flow.triggerKeyword)
-                      .split(",")
-                      .map((kw) => kw.trim().toLowerCase())
-                      .filter(Boolean);
-                    return keywords.some((kw) => lowerContent.includes(kw));
-                  });
+                  (conversation.mode === "ai"
+                    ? activeFlows.find((flow) => {
+                      if (flow.phoneNumberId && flow.phoneNumberId !== phoneNumberId) return false;
+                      if (flow.triggerType === "ctwa_ad") {
+                        if (!hasCtwaReferral) return false;
+                        const adFilter = String(flow.triggerKeyword || "").trim().toLowerCase();
+                        if (!adFilter) return true;
+                        return (
+                          referralAdId.toLowerCase().includes(adFilter) ||
+                          referralHeadline.toLowerCase().includes(adFilter) ||
+                          lowerContent.includes(adFilter)
+                        );
+                      }
+                      if (flow.triggerType === "any_message") return true;
+                      if (flow.triggerType === "new_contact" && isNewConversation) return true;
+                      if (!flow.triggerKeyword) return false;
+                      const keywords = String(flow.triggerKeyword)
+                        .split(",")
+                        .map((kw) => kw.trim().toLowerCase())
+                        .filter(Boolean);
+                      return keywords.some((kw) => lowerContent.includes(kw));
+                    })
+                    : undefined);
 
                 if (matchedFlow) {
                   const nodes = (Array.isArray(matchedFlow.nodes) ? matchedFlow.nodes : []) as WhatsAppFlowNodeData[];
@@ -1273,8 +1328,13 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                   conversation.activeFlowContext = awaitingNextReplyNodeId ? flowCtx : {};
                   conversation.flowResumeAt = scheduledResumeAt;
                   conversation.flowWaitCancelOnReply = scheduledCancelOnReply;
-                  if (switchToHuman) conversation.mode = "human";
-                  else if (humanModeKeywordFlow) conversation.mode = "ai";
+                  if (switchToHuman) {
+                    conversation.mode = "human";
+                    conversation.humanPauseUntil = null;
+                  } else if (humanModeKeywordFlow) {
+                    conversation.mode = "ai";
+                    conversation.humanPauseUntil = null;
+                  }
                   await conversation.save();
 
                   if (touchedNodeIds.size > 0 || !resumedFlow) {
@@ -1288,11 +1348,17 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
                     }
                     void WhatsAppFlowModel.updateOne({ _id: matchedFlow._id }, { $inc: incStats }).catch(() => undefined);
                   }
+                  const lastAnalyzedAt = conversation.leadAnalysis?.analyzedAt
+                    ? new Date(conversation.leadAnalysis.analyzedAt).getTime()
+                    : 0;
+                  if (!awaitingNextReplyNodeId || !lastAnalyzedAt || Date.now() - lastAnalyzedAt > 45_000) {
+                    void analyzeSingleWhatsAppConversation(ownerId, String(conversation._id)).catch(() => undefined);
+                  }
                   continue;
                 }
 
                 // 4c. Production Multi-Turn Conversational AI Auto-Reply
-                if (!aiAutoReplyEnabled) continue;
+                if (!aiAutoReplyEnabled || conversation.mode === "human") continue;
                 const resolvedWelcome =
                   activeCustomAgent?.welcomeMessage || agentConfig?.welcomeMessage || "";
                 const resolvedSenderLabel =
@@ -1423,6 +1489,12 @@ export async function processWhatsAppInboundWebhook(body: Record<string, unknown
             } catch (aiErr) {
               console.warn("[WhatsApp Webhook] Automated AI reply error:", aiErr);
             }
+          }
+          const lastWaAnalyzedAt = conversation.leadAnalysis?.analyzedAt
+            ? new Date(conversation.leadAnalysis.analyzedAt).getTime()
+            : 0;
+          if (!lastWaAnalyzedAt || Date.now() - lastWaAnalyzedAt > 45_000) {
+            void analyzeSingleWhatsAppConversation(ownerId, String(conversation._id)).catch(() => undefined);
           }
         }
       }
@@ -2111,12 +2183,6 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
     { contactName: customerName, contactPhone: phone, inboundMessage: flowCtx.message || flowCtx.orderNumber || "" },
   );
 
-  if (flowMedia) {
-    const mediaOpts: Parameters<typeof sendWhatsAppMessage>[3] =
-      flowMedia.type === "image" ? { type: "image", image: { link: flowMedia.url } } : { type: "document", document: { link: flowMedia.url } };
-    await sendWhatsAppMessage(connectedWaba.phoneNumberId, connectedWaba.accessToken, phone, mediaOpts).catch(() => undefined);
-  }
-
   const builtMsg = buildWhatsAppSendOptionsForMessage({
     bodyText: finalMessage,
     primaryMessageNode,
@@ -2127,6 +2193,12 @@ export async function executeIncomingEcommerceFlowWebhook(params: {
     inboundText: flowCtx.message || flowCtx.orderNumber || "",
   });
   const sendOptions = builtMsg.sendOptions;
+
+  if (flowMedia && sendOptions.type !== "template") {
+    const mediaOpts: Parameters<typeof sendWhatsAppMessage>[3] =
+      flowMedia.type === "image" ? { type: "image", image: { link: flowMedia.url } } : { type: "document", document: { link: flowMedia.url } };
+    await sendWhatsAppMessage(connectedWaba.phoneNumberId, connectedWaba.accessToken, phone, mediaOpts).catch(() => undefined);
+  }
 
   const sendResult = await sendWhatsAppMessage(
     connectedWaba.phoneNumberId,

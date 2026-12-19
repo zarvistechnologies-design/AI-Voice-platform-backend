@@ -197,8 +197,67 @@ export type WhatsAppTemplate = {
   category?: string;
   language: string;
   status: string;
-  components: Array<{ type?: string; text?: string; format?: string; buttons?: unknown[] }>;
+  components: Array<{
+    type?: string;
+    text?: string;
+    format?: string;
+    example?: { header_handle?: string[] };
+    buttons?: unknown[];
+  }>;
 };
+
+export function firstHttpMediaUrl(raw?: string | null): string {
+  for (const candidate of String(raw || "").split(/[\n,]+/)) {
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.toString();
+      }
+    } catch {
+      // Ignore malformed media URL candidates.
+    }
+  }
+  return "";
+}
+
+export function buildWhatsAppTemplateComponents(input: {
+  headerFormat?: string | null;
+  headerMediaUrl?: string | null;
+  bodyVariables?: string[];
+}): { components?: unknown[]; usesMediaHeader: boolean; resolvedHeaderMediaUrl: string } {
+  const format = String(input.headerFormat || "NONE").toUpperCase();
+  const components: unknown[] = [];
+  let usesMediaHeader = false;
+  let resolvedHeaderMediaUrl = "";
+
+  if (format === "IMAGE" || format === "VIDEO" || format === "DOCUMENT") {
+    usesMediaHeader = true;
+    resolvedHeaderMediaUrl = firstHttpMediaUrl(input.headerMediaUrl);
+    if (resolvedHeaderMediaUrl) {
+      const mediaKind = format.toLowerCase() as "image" | "video" | "document";
+      components.push({
+        type: "header",
+        parameters: [{ type: mediaKind, [mediaKind]: { link: resolvedHeaderMediaUrl } }],
+      });
+    }
+  }
+
+  const vars = (input.bodyVariables ?? []).map((v) => String(v ?? "").trim()).filter(Boolean);
+  if (vars.length > 0) {
+    components.push({
+      type: "body",
+      parameters: vars.map((text) => ({ type: "text", text })),
+    });
+  }
+
+  return {
+    components: components.length > 0 ? components : undefined,
+    usesMediaHeader,
+    resolvedHeaderMediaUrl,
+  };
+}
 
 export async function listWabaTemplates(wabaId: string, accessToken: string): Promise<WhatsAppTemplate[]> {
   if (!/^\d{5,30}$/.test(wabaId)) throw new HttpError(400, "Connected WhatsApp Business Account ID is invalid.");

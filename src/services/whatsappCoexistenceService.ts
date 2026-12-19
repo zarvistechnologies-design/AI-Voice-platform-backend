@@ -1,5 +1,6 @@
 import { cleanPhoneNumber } from "./whatsappService.js";
 import {
+  WhatsAppAgentConfigModel,
   WhatsAppContactModel,
   WhatsAppConversationModel,
   WhatsAppMessageModel,
@@ -305,6 +306,16 @@ export async function upsertCoexistenceEcho(params: {
     { upsert: true, new: true },
   );
 
+  const agentConfig = await WhatsAppAgentConfigModel.findOne({ ownerId })
+    .select("defaultConversationMode pauseAiOnMobileReply mobileReplyPauseMinutes")
+    .lean();
+  const workspaceDefaultMode = agentConfig?.defaultConversationMode === "human" ? "human" : "ai";
+  const shouldPauseOnMobile = !isHistory && (workspaceDefaultMode === "human" || agentConfig?.pauseAiOnMobileReply !== false);
+  const pauseMinutes = Math.max(1, Math.min(240, Number(agentConfig?.mobileReplyPauseMinutes ?? 15)));
+  const pauseUntilDate = workspaceDefaultMode === "human"
+    ? null
+    : new Date(Date.now() + pauseMinutes * 60_000);
+
   let conversation = await findWhatsAppConversationForLine(ownerId, recipientPhone, phoneNumberId);
 
   if (!conversation) {
@@ -318,8 +329,9 @@ export async function upsertCoexistenceEcho(params: {
       lastMessageTimestamp: msgDate,
       unreadCount: 0,
       status: "open",
-      // Switch live echoes to human so AI does not override a mobile app reply; keep historical imports in AI mode.
-      mode: isHistory ? "ai" : "human",
+      // Temporary cooldown on mobile app echo avoids human/bot clash without trapping chats permanently.
+      mode: shouldPauseOnMobile ? "human" : workspaceDefaultMode,
+      humanPauseUntil: shouldPauseOnMobile ? pauseUntilDate : null,
       tags: [tagToAdd],
     });
   } else {
@@ -333,8 +345,9 @@ export async function upsertCoexistenceEcho(params: {
     if (profileName && (!conversation.contactName || conversation.contactName === "Customer")) {
       conversation.contactName = profileName;
     }
-    if (!isHistory) {
+    if (shouldPauseOnMobile) {
       conversation.mode = "human";
+      conversation.humanPauseUntil = pauseUntilDate;
     }
     if (!Array.isArray(conversation.tags)) {
       conversation.tags = [tagToAdd];

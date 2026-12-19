@@ -230,6 +230,90 @@ export async function backfillCampaignOutcomes(
   return result.modifiedCount;
 }
 
+const NEUTRAL_ENUM_OPTION_PRIORITY: ReadonlyArray<RegExp> = [
+  /^not asked$/i,
+  /^not mentioned$/i,
+  /^no response$/i,
+  /^missed$/i,
+  /^unknown$/i,
+  /^not stated$/i,
+  /^not decided$/i,
+  /^(?:none|n\/a|unspecified|not available|not applicable)$/i,
+];
+
+const NEUTRAL_ENUM_OPTION_PATTERN =
+  /^(?:no response|not asked|not mentioned|not decided|not stated|not available|not applicable|unspecified|unknown|none|n\/a|missed)$/i;
+
+export function extractCallerTranscript(transcript: string): string {
+  const lines = transcript.split(/\r?\n/);
+  const hasRolePrefixes = lines.some((line) => /^(?:user|assistant|system)\s*:/i.test(line.trim()));
+  if (!hasRolePrefixes) {
+    return transcript.replace(/\s+/g, " ").trim();
+  }
+  const callerLines: string[] = [];
+  let activeRole: "user" | "assistant" | "system" | "unknown" = "unknown";
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^user\s*:/i.test(line)) {
+      activeRole = "user";
+      const content = line.replace(/^user\s*:\s*/i, "").trim();
+      if (content) callerLines.push(content);
+      continue;
+    }
+    if (/^(?:assistant|system)\s*:/i.test(line)) {
+      activeRole = /^assistant\s*:/i.test(line) ? "assistant" : "system";
+      continue;
+    }
+    if (activeRole === "user") {
+      callerLines.push(line);
+    }
+  }
+  return callerLines.join(" ").replace(/\s+/g, " ").trim();
+}
+
+export function neutralEnumFallback(options: string[] = []): string | null {
+  for (const priorityPattern of NEUTRAL_ENUM_OPTION_PRIORITY) {
+    const match = options.find((option) => priorityPattern.test(String(option ?? "").trim()));
+    if (match) return match;
+  }
+  for (const option of options) {
+    const lower = String(option ?? "").trim().toLowerCase();
+    if (
+      lower.includes("not asked") ||
+      lower.includes("not mentioned") ||
+      lower.includes("no response") ||
+      lower.includes("not decided") ||
+      lower === "unknown"
+    ) {
+      return option;
+    }
+  }
+  return null;
+}
+
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchEnumOptionFromCallerText(callerLower: string, options: string[] = []): string | null {
+  if (!callerLower || !options.length) return null;
+  const nonNeutralCandidates = options
+    .map((option) => String(option ?? "").trim())
+    .filter((option) => option && !NEUTRAL_ENUM_OPTION_PATTERN.test(option))
+    .sort((a, b) => b.length - a.length);
+
+  for (const option of nonNeutralCandidates) {
+    const phrase = option.toLowerCase().replaceAll("_", " ").replace(/\s+/g, " ").trim();
+    if (!phrase || phrase.length < 2) continue;
+    const pattern = new RegExp(`\\b${escapeRegex(phrase)}\\b`, "i");
+    if (pattern.test(callerLower)) {
+      return option;
+    }
+  }
+  return null;
+}
+
 function inferPriority(text: string, options: string[] = []) {
   const normalized = text.toLowerCase();
   const value =
@@ -237,23 +321,27 @@ function inferPriority(text: string, options: string[] = []) {
       ? "urgent"
       : /(problem|complaint|angry|cancel|failed)/.test(normalized)
         ? "high"
-        : /(later|whenever|low priority)/.test(normalized)
+        : !normalized.trim() || /(later|whenever|low priority|not interested|no thanks|okay)/.test(normalized)
           ? "low"
-          : "medium";
-  return options.length && !options.includes(value) ? options[0] : value;
+          : "low";
+  if (!options.length) return value;
+  if (options.includes(value)) return value;
+  return neutralEnumFallback(options);
 }
 
-function localStructuredOutput(
+export function localStructuredOutput(
   transcript: string,
   fields: ExtractionField[],
   call: { callerNumber?: string; calledNumber?: string; status?: string; durationSeconds?: number },
 ) {
-  const text = transcript.replace(/\s+/g, " ").trim();
-  const lower = text.toLowerCase();
+  // Ground regex fallback strictly on human caller turns so assistant pitch lines
+  // (e.g. "क्या आप interested हैं?", "personal ya business") never taint extracted fields.
+  const callerText = extractCallerTranscript(transcript);
+  const callerLower = callerText.toLowerCase();
   const output: Record<string, unknown> = {};
-  const email = firstMatch(text, [/\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i]);
-  const phone = call.callerNumber || firstMatch(text, [/(\+?\d[\d\s().-]{7,}\d)/]);
-  const date = firstMatch(text, [
+  const email = firstMatch(callerText, [/\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i]);
+  const phone = firstMatch(callerText, [/(\+?\d[\d\s().-]{7,}\d)/]) || call.callerNumber || "";
+  const date = firstMatch(callerText, [
     /\b(today|tomorrow|next (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b/i,
     /\b(\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\b/,
   ]);
@@ -261,33 +349,34 @@ function localStructuredOutput(
   for (const field of fields) {
     const key = field.key.toLowerCase();
     if (key.includes("outcome")) {
-      output[field.key] = inferOutcome(lower, field.options);
+      const inferred = inferOutcome(callerLower, field.options);
+      output[field.key] = inferred ?? (!callerText && field.options?.includes("missed") ? "missed" : neutralEnumFallback(field.options));
     } else if (key.includes("priority") || key.includes("urgency")) {
-      output[field.key] = inferPriority(lower, field.options);
+      output[field.key] = inferPriority(callerLower, field.options);
     } else if (key.includes("caller") && key.includes("name")) {
-      output[field.key] = firstMatch(text, [
+      output[field.key] = firstMatch(callerText, [
         /\bmy name is ([A-Za-z][A-Za-z\s.'-]{1,80})/i,
         /\bthis is ([A-Za-z][A-Za-z\s.'-]{1,80})/i,
         /\bi am ([A-Za-z][A-Za-z\s.'-]{1,80})/i,
       ]);
     } else if (key.includes("intent") || key.includes("reason")) {
       output[field.key] =
-        lower.includes("appointment") || lower.includes("book")
+        callerLower.includes("appointment") || callerLower.includes("book")
           ? "appointment"
-          : lower.includes("price") || lower.includes("cost")
+          : callerLower.includes("price") || callerLower.includes("cost")
             ? "pricing"
-            : lower.includes("support") || lower.includes("problem")
+            : callerLower.includes("support") || callerLower.includes("problem")
               ? "support"
-              : lower.includes("cancel")
+              : callerLower.includes("cancel")
                 ? "cancellation"
                 : "";
     } else if (key.includes("next")) {
       output[field.key] =
-        lower.includes("call back") || lower.includes("follow up")
+        callerLower.includes("call back") || callerLower.includes("follow up")
           ? "follow_up"
-          : lower.includes("book") || lower.includes("appointment")
+          : callerLower.includes("book") || callerLower.includes("appointment")
             ? "schedule_appointment"
-            : lower.includes("email")
+            : callerLower.includes("email")
               ? "send_email"
               : "";
     } else if (key.includes("email")) {
@@ -297,20 +386,26 @@ function localStructuredOutput(
     } else if (field.type === "date" || key.includes("date") || key.includes("time")) {
       output[field.key] = date;
     } else if (field.type === "number") {
-      const value = firstMatch(text, [/\b(\d+(?:\.\d+)?)\b/]);
+      const value = firstMatch(callerText, [/\b(\d+(?:\.\d+)?)\b/]);
       output[field.key] = value ? Number(value) : null;
     } else if (field.type === "boolean") {
-      output[field.key] = /\b(yes|confirmed|agree|interested|resolved)\b/i.test(text);
+      if (/\b(yes|confirmed|agree|agreed|haan|ha)\b/i.test(callerText)) {
+        output[field.key] = true;
+      } else if (/\b(no|not|never|decline|declined|refuse|refused|nahi)\b/i.test(callerText)) {
+        output[field.key] = false;
+      } else {
+        output[field.key] = null;
+      }
     } else if (field.type === "enum" && field.options?.length) {
       output[field.key] =
-        field.options.find((option) => lower.includes(option.toLowerCase().replaceAll("_", " "))) ?? field.options[0];
+        matchEnumOptionFromCallerText(callerLower, field.options) ?? neutralEnumFallback(field.options);
     } else if (key.includes("location") || key.includes("city") || key.includes("area")) {
-      output[field.key] = firstMatch(text, [
+      output[field.key] = firstMatch(callerText, [
         /\b(?:in|at|around|for)\s+([A-Za-z0-9\s,.-]{2,40})(?:\s+city|\s+area|[;.]|$)/i,
         /\b(?:location|place|city|area)(?:\s+is|\s*:\s*|\s+in)?\s+([A-Za-z0-9\s,.-]{2,40})/i,
       ]);
     } else if (key.includes("budget") || key.includes("price") || key.includes("cost")) {
-      output[field.key] = firstMatch(text, [
+      output[field.key] = firstMatch(callerText, [
         /\b(?:budget|price|range)(?:\s+of|\s+is|\s*:\s*|\s*~)?\s*([₹$€£A-Za-z0-9\s,.-]{2,30})/i,
         /\b(\d+(?:\.\d+)?\s*(?:crore|cr|lakh|lac|k|million|thousand))/i,
       ]);
@@ -324,29 +419,81 @@ function localStructuredOutput(
   return output;
 }
 
-async function aiStructuredOutput(transcript: string, fields: ExtractionField[]) {
-  if (!env.enablePostCallAiAnalysis || (!env.googleApiKey && !env.openaiApiKey) || fields.length === 0) return null;
+export function normalizeStructuredOutput(
+  raw: Record<string, unknown>,
+  fields: ExtractionField[],
+): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {};
+  for (const field of fields) {
+    const val = raw[field.key];
+    if (field.type === "enum" && field.options?.length) {
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        const exact = field.options.find(
+          (option) => option.trim().toLowerCase() === trimmed.toLowerCase(),
+        );
+        if (exact) {
+          normalized[field.key] = exact;
+          continue;
+        }
+      }
+      normalized[field.key] = neutralEnumFallback(field.options);
+      continue;
+    }
+    if (field.type === "boolean") {
+      if (typeof val === "boolean") {
+        normalized[field.key] = val;
+      } else if (typeof val === "string") {
+        const lower = val.trim().toLowerCase();
+        normalized[field.key] = lower === "true" || lower === "yes" ? true : lower === "false" || lower === "no" ? false : null;
+      } else {
+        normalized[field.key] = null;
+      }
+      continue;
+    }
+    if (field.type === "number") {
+      if (val === null || val === undefined || val === "") {
+        normalized[field.key] = null;
+      } else {
+        const num = Number(val);
+        normalized[field.key] = Number.isFinite(num) ? num : null;
+      }
+      continue;
+    }
+    if (val === null || val === undefined) {
+      normalized[field.key] = "";
+    } else {
+      const str = String(val).trim();
+      normalized[field.key] = /^(null|none|n\/a|unknown)$/i.test(str) ? "" : str.slice(0, 1000);
+    }
+  }
+  return normalized;
+}
+
+export async function aiStructuredOutput(transcript: string, fields: ExtractionField[]) {
+  if ((!env.googleApiKey && !env.openaiApiKey) || fields.length === 0) return null;
+  if (process.env.DISABLE_POST_CALL_AI_ANALYSIS === "true") return null;
   const systemPrompt = [
     "You are a strict, high-precision factual data extraction engine for telephone call transcripts.",
     "Your absolute priority is 100% FACTUAL ACCURACY. Output valid JSON only.",
     "",
     "MANDATORY EXTRACTION RULES (Must be strictly followed):",
-    "1. CALLER GROUNDING: Extract ONLY data that the human CALLER explicitly, unambiguously, and affirmatively stated or confirmed during the call.",
-    "2. NO ASSISTANT CONTAMINATION: Never copy options, examples, or suggestions offered by the AI assistant as caller details unless the caller explicitly accepted or repeated them.",
-    "3. ZERO GUESSWORK OR HALLUCINATION: If a field was not explicitly stated, or was vague, or was declined by the caller, you MUST set its value to null. Never assume, extrapolate, or fill in plausible defaults.",
+    "1. CALLER GROUNDING & SHORT CALLS: Extract ONLY data that the human CALLER explicitly, unambiguously, and affirmatively stated or confirmed during the call. Minimal acknowledgments ('Okay', 'Hello', 'Hmm', 'Yes speak') or isolated unclear words/numbers do NOT indicate interest, priority, or caller intent — leave `intent` null/empty and do not mark as 'follow_up' or 'qualified' when no real two-way conversation occurred.",
+    "2. NO ASSISTANT CONTAMINATION: Never copy product names, offers, options, examples, or suggestions mentioned ONLY by the AI assistant (for example in an outbound pitch) into `intent`, `use_of_fund`, or any other field unless the human caller explicitly stated or confirmed them.",
+    "3. FIELD DESCRIPTIONS & ZERO GUESSWORK: Follow each field's `description` rules strictly. If a field was not explicitly stated by the caller, or was vague, or was declined, NEVER guess or pick affirmative/default options. If an enum field includes an explicit unknown/negative option (e.g. 'Not asked', 'Not mentioned', 'No Response', 'missed', 'Not decided'), use that matching option; otherwise output null.",
     "4. HUMAN CALLER NAME: Extract the human caller's actual name ONLY if the caller gave their personal name. Never extract the name of the assistant, receptionist, clinic, or doctor as the caller name.",
     "5. CONCRETE SPECIFICITY: Avoid vague conversational words like 'interested', 'maybe', 'later', 'soon', 'sometime'. Output exact, specific details (e.g. '₹2.5 Crore', 'Bandra West', 'Root Canal', '2026-09-26 11:30 AM').",
     "6. DATA TYPES & FORMATTING:",
-    "   - string: Concise, clean text without conversational filler words or quotes.",
+    "   - string: Concise, clean text without conversational filler words or quotes (empty string or null if not stated).",
     "   - number: Pure numeric values only (e.g. 2500000).",
     "   - boolean: true ONLY if caller explicitly agreed/confirmed; false if caller explicitly declined; null if not discussed.",
-    "   - enum: Must strictly match one of the allowed options. If caller intent does not clearly match any option, output null.",
+    "   - enum: Must strictly match one of the allowed options. Follow the field description; if caller intent was not expressed, choose the appropriate unknown/no-response option from options (if provided) or null.",
     "7. OUTCOMES:",
     "   - 'qualified': Caller explicitly met required criteria and committed to next step or appointment.",
-    "   - 'follow_up': Caller asked for a callback, requested time to think, or needs human staff follow-up.",
+    "   - 'follow_up': Caller explicitly asked for a callback, requested time to think, or needs human staff follow-up.",
     "   - 'resolved': Caller's inquiry was fully answered with no further action required.",
     "   - 'not_interested': Caller declined, refused, or stated they do not want the service.",
-    "   - 'missed': Call was hung up, silent, or ended before any conversation took place.",
+    "   - 'missed': Call was hung up, silent, voicemail, or ended before any meaningful customer conversation took place (including calls with only greetings or 1-2 unclear words).",
   ].join("\n");
 
   const parsed = await requestAnalysisJson(
@@ -363,7 +510,7 @@ async function aiStructuredOutput(transcript: string, fields: ExtractionField[])
     }),
   );
   return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-    ? (parsed as Record<string, unknown>)
+    ? normalizeStructuredOutput(parsed as Record<string, unknown>, fields)
     : null;
 }
 

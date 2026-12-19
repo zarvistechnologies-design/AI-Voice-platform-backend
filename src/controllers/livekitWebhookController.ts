@@ -81,59 +81,72 @@ function retryParticipantNumberRefresh(roomName: string) {
   }, 2500);
 }
 
+async function activateCallAndEnsureRecording(roomName: string, metadata?: string) {
+  const activeCall = await markCallActive(roomName, metadata);
+  if (activeCall) {
+    void ensureCallRecordingStarted(roomName, activeCall).catch((error) => {
+      console.error(JSON.stringify({
+        event: "webhook-call-recording-start-failed",
+        roomName,
+        error: error instanceof Error ? error.message : String(error),
+      }));
+    });
+  }
+}
+
 export async function receiveLivekitWebhook(request: Request, response: Response) {
   if (!env.livekitApiKey || !env.livekitApiSecret) {
     throw new HttpError(503, "LiveKit webhook validation is not configured.");
   }
   const body = Buffer.isBuffer(request.body) ? request.body.toString("utf8") : String(request.body);
   const event = await receiver.receive(body, request.headers.authorization);
+  const eventName: string = event.event;
   const roomName = event.room?.name || event.egressInfo?.roomName;
   if (!roomName) {
     response.status(204).end();
     return;
   }
 
-  if (event.event === "room_started") {
+  if (eventName === "room_started") {
     await ensureCallRecordForRoom(roomName, event.room?.metadata);
-  } else if (event.event === "participant_joined") {
+  } else if (eventName === "participant_joined") {
     if (!shouldActivateCallOnParticipantJoin(roomName, event.participant)) {
       // Inbound route metadata is only a locator. The agent worker owns the
       // active transition after it has loaded the authoritative MongoDB agent,
       // while outbound agent joins must not count unanswered ringing time.
       await ensureCallRecordForRoom(roomName, event.room?.metadata);
     } else {
-      const activeCall = await markCallActive(roomName, event.room?.metadata);
-      if (activeCall) {
-        void ensureCallRecordingStarted(roomName, activeCall).catch((error) => {
-          console.error(JSON.stringify({
-            event: "webhook-call-recording-start-failed",
-            roomName,
-            error: error instanceof Error ? error.message : String(error),
-          }));
-        });
-      }
+      await activateCallAndEnsureRecording(roomName, event.room?.metadata);
     }
     if (event.participant) await updateCallParticipant(roomName, event.participant);
     await refreshCallParticipantNumbers(roomName).catch(() => undefined);
     retryParticipantNumberRefresh(roomName);
-  } else if (event.event === "participant_left" || event.event === "participant_connection_aborted") {
+  } else if (eventName === "participant_attributes_changed") {
+    if (event.participant) await updateCallParticipant(roomName, event.participant);
+    if (shouldActivateCallOnParticipantJoin(roomName, event.participant)) {
+      await activateCallAndEnsureRecording(roomName, event.room?.metadata);
+    }
+  } else if (eventName === "participant_left" || eventName === "participant_connection_aborted") {
     if (event.participant) await updateCallParticipant(roomName, event.participant);
     if (isOutboundCallerParticipant(roomName, event.participant)) {
-      await finishOutboundCallAfterCallerDeparture(roomName, event.event);
+      await finishOutboundCallAfterCallerDeparture(roomName, eventName as "participant_left" | "participant_connection_aborted");
     }
-  } else if (event.event === "track_published" || event.event === "track_unpublished") {
+  } else if (eventName === "track_published" || eventName === "track_unpublished") {
     if (event.participant) await updateCallParticipant(roomName, event.participant);
-  } else if (event.event === "room_finished") {
+    if (eventName === "track_published" && shouldActivateCallOnParticipantJoin(roomName, event.participant)) {
+      await activateCallAndEnsureRecording(roomName, event.room?.metadata);
+    }
+  } else if (eventName === "room_finished") {
     await refreshCallParticipantNumbers(roomName).catch(() => undefined);
     await completeCall(roomName, "room_finished");
-  } else if (event.event.startsWith("egress_") && event.egressInfo) {
+  } else if (eventName.startsWith("egress_") && event.egressInfo) {
     const egress = event.egressInfo;
     const file = egress.fileResults[0] ?? (egress.result.case === "file" ? egress.result.value : undefined);
     const failed = Boolean(egress.error);
     await updateCallRecording({
       roomName: egress.roomName || roomName,
       egressId: egress.egressId,
-      status: event.event === "egress_ended" ? (failed ? "failed" : "completed") : "active",
+      status: eventName === "egress_ended" ? (failed ? "failed" : "completed") : "active",
       key: file?.filename,
       url: file?.location,
       durationSeconds: file ? Number(file.duration) / 1_000_000_000 : undefined,

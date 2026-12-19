@@ -17,7 +17,7 @@ import { normalizedCampaignOutcome } from "./callIntelligenceService.js";
 import { callUsesFailedBranch } from "./automationCallBranch.js";
 import { startOutboundCall } from "./livekitService.js";
 import { acquirePhoneNumberCallAdmission } from "./phoneNumberCallAdmissionService.js";
-import { cleanPhoneNumber, getWhatsAppTemplate, sendWhatsAppMessage } from "./whatsappService.js";
+import { buildWhatsAppTemplateComponents, cleanPhoneNumber, getWhatsAppTemplate, sendWhatsAppMessage } from "./whatsappService.js";
 import { isCustomWhatsAppApiMetadata, sendCustomWhatsAppMessage } from "./customWhatsAppApiService.js";
 import { findWhatsAppConversationForLine } from "./whatsappCoexistenceService.js";
 import { decryptSecret } from "../utils/secretCrypto.js";
@@ -628,25 +628,53 @@ export async function processAutomationRuns(limit = 20) {
                 });
                 metaMessageId = result.messageId;
               } else if (node.config.messageMode !== "ai_dynamic" && wabaId && node.config.templateName) {
-                const metaTemplate = await getWhatsAppTemplate(wabaId, token, node.config.templateName, node.config.language || "en").catch(() => null);
-                if (metaTemplate && metaTemplate.status === "APPROVED" && !whatsAppTemplateIssues(node, metaTemplate).length) {
-                  const variables = (node.config.bodyVariables || "")
-                    .split(",")
-                    .map((value) => replaceVars(value.trim()))
-                    .filter(Boolean);
-                  const components = variables.length ? [{ type: "body", parameters: variables.map((text) => ({ type: "text", text })) }] : undefined;
-                  const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
-                    type: "template",
-                    template: { name: node.config.templateName, language: { code: node.config.language || "en" }, components },
-                  });
-                  metaMessageId = result.messageId;
-                } else {
-                  const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
-                    type: "text",
-                    text: renderedText,
-                  });
-                  metaMessageId = result.messageId;
+                const requestedLanguage = node.config.language || localTemplate?.language || "en";
+                const metaTemplate = await getWhatsAppTemplate(wabaId, token, node.config.templateName, requestedLanguage);
+                if (!metaTemplate) {
+                  throw new Error(`Template ${node.config.templateName} was not found in Meta with language ${requestedLanguage}.`);
                 }
+                if (metaTemplate.status !== "APPROVED") {
+                  throw new Error(`Template ${node.config.templateName} is ${metaTemplate.status} in Meta.`);
+                }
+                const headerComponent = metaTemplate.components.find((c) => c.type?.toUpperCase() === "HEADER");
+                const rawHeaderMedia =
+                  replaceVars(String(node.config.headerMediaUrl || node.config.mediaUrls || node.config.mediaUrl || "").trim()) ||
+                  String(localTemplate?.headerMediaUrl || "").trim() ||
+                  String(headerComponent?.example?.header_handle?.[0] || "").trim();
+                const templateIssues = whatsAppTemplateIssues(
+                  {
+                    ...node,
+                    config: {
+                      ...node.config,
+                      ...(rawHeaderMedia ? { headerMediaUrl: rawHeaderMedia } : {}),
+                    },
+                  },
+                  metaTemplate,
+                );
+                if (templateIssues.length) {
+                  throw new Error(templateIssues.map((issue) => issue.message).join(" "));
+                }
+                const variables = (node.config.bodyVariables || "")
+                  .split(",")
+                  .map((value) => replaceVars(value.trim()))
+                  .filter(Boolean);
+                const builtTemplate = buildWhatsAppTemplateComponents({
+                  headerFormat: headerComponent?.format || localTemplate?.headerType || "NONE",
+                  headerMediaUrl: rawHeaderMedia,
+                  bodyVariables: variables,
+                });
+                if (builtTemplate.usesMediaHeader && !builtTemplate.resolvedHeaderMediaUrl) {
+                  throw new Error(`Template ${node.config.templateName} requires a public HTTPS header media URL.`);
+                }
+                const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
+                  type: "template",
+                  template: {
+                    name: node.config.templateName,
+                    language: { code: metaTemplate.language || requestedLanguage },
+                    components: builtTemplate.components,
+                  },
+                });
+                metaMessageId = result.messageId;
               } else {
                 const result = await sendWhatsAppMessage(integration.accountId, token, run.contactPhone, {
                   type: "text",

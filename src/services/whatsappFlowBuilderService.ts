@@ -1,7 +1,11 @@
 import { env } from "../config/env.js";
 import { assertSafePublicUrl } from "../utils/safePublicUrl.js";
 import { fetchEcommerceCatalog, lookupEcommerceOrder } from "./ecommerceIntegrationService.js";
-import type { WhatsAppInteractiveListSection, WhatsAppSendMessageOptions } from "./whatsappService.js";
+import {
+  buildWhatsAppTemplateComponents,
+  type WhatsAppInteractiveListSection,
+  type WhatsAppSendMessageOptions,
+} from "./whatsappService.js";
 
 export type WhatsAppFlowTriggerType =
   | "keyword"
@@ -614,22 +618,26 @@ export function buildWhatsAppSendOptionsForMessage(params: {
       .map((v) => v.trim())
       .filter(Boolean)
       .map((v) => applyWhatsAppFlowVariables(v, params.flowCtx, params.contactName, params.contactPhone, params.inboundText));
+    const resolvedMediaUrl = node.mediaUrl
+      ? applyWhatsAppFlowVariables(node.mediaUrl, params.flowCtx, params.contactName, params.contactPhone, params.inboundText)
+      : undefined;
+    const headerFormat = node.mediaType
+      ? node.mediaType.toUpperCase()
+      : resolvedMediaUrl
+        ? "IMAGE"
+        : "NONE";
+    const built = buildWhatsAppTemplateComponents({
+      headerFormat,
+      headerMediaUrl: resolvedMediaUrl,
+      bodyVariables: rawVars,
+    });
     return {
       sendOptions: {
         type: "template",
         template: {
           name: node.templateName.trim(),
           language: { code: (node.templateLanguage || "en_US").trim() },
-          ...(rawVars.length > 0
-            ? {
-              components: [
-                {
-                  type: "body",
-                  parameters: rawVars.map((text) => ({ type: "text", text })),
-                },
-              ],
-            }
-            : {}),
+          ...(built.components ? { components: built.components } : {}),
         },
       },
       templatePreview: {

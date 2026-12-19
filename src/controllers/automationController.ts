@@ -391,7 +391,10 @@ export async function triggerAutomationWebhook(request: Request, response: Respo
     body.name ?? body.fullName ?? body.contactName ?? body.customer_name ?? "Webhook Lead",
   ).trim().slice(0, 120);
   const eventId = String(body.eventId ?? body.event_id ?? "").trim().slice(0, 160) || `webhook:${cleanedDigits}:${randomUUID()}`;
-  const customNote = String(body.message ?? body.note ?? body.notes ?? body.summary ?? "").trim().slice(0, 500);
+  const customNote = String(
+    body.message ?? body.note ?? body.notes ?? body.summary ?? body.property ?? body.intent ?? body.topic ?? "",
+  ).trim().slice(0, 500);
+  const propertyName = String(body.property ?? "").trim().slice(0, 200);
 
   let run;
   try {
@@ -412,6 +415,7 @@ export async function triggerAutomationWebhook(request: Request, response: Respo
             consentConfirmed: true,
             source: "webhook",
             webhookPayload: body,
+            ...(propertyName ? { property: propertyName } : {}),
             ...(customNote ? { lastMessageText: customNote } : {}),
           },
         },

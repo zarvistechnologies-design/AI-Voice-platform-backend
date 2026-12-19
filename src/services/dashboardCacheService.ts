@@ -169,9 +169,68 @@ function localBypassActive(organizationId: string) {
   return false;
 }
 
+function invalidateLocalCacheForOrg(organizationId: string) {
+  const tenantKeyPrefix = dataKey(organizationId, "");
+  localGenerationByOrg.set(organizationId, (localGenerationByOrg.get(organizationId) ?? 0) + 1);
+  for (const cacheKey of localFallbackCache.keys()) {
+    if (cacheKey.startsWith(tenantKeyPrefix)) {
+      localFallbackCache.delete(cacheKey);
+    }
+  }
+}
+
+function readWithLocalFallback<T>(
+  organizationId: string,
+  resource: string,
+  loader: () => Promise<T>,
+  options: { isCacheable?: (value: T) => boolean } = {},
+  respectLocalBypass = true,
+): Promise<T> {
+  if (respectLocalBypass && localBypassActive(organizationId)) return loader();
+  const localGen = localGenerationByOrg.get(organizationId) ?? 0;
+  const localKey = dataKey(organizationId, resource);
+  const cached = localFallbackCache.get(localKey);
+  if (
+    cached &&
+    cached.generation === localGen &&
+    cached.expiresAt > Date.now() &&
+    (options.isCacheable?.(cached.value as T) ?? true)
+  ) {
+    return Promise.resolve(cached.value as T);
+  }
+  const localInFlightKey = `${localKey}:local:${localGen}`;
+  const existingLocalLoad = inFlightLoads.get(localInFlightKey);
+  if (existingLocalLoad) return existingLocalLoad as Promise<T>;
+  const localLoad = loader()
+    .then((value) => {
+      if (
+        !invalidatedInFlightLoads.has(localInFlightKey) &&
+        (!respectLocalBypass || !localBypassActive(organizationId)) &&
+        (localGenerationByOrg.get(organizationId) ?? 0) === localGen &&
+        (options.isCacheable?.(value) ?? true)
+      ) {
+        if (localFallbackCache.size >= LOCAL_CACHE_MAX_ENTRIES) {
+          localFallbackCache.clear();
+        }
+        localFallbackCache.set(localKey, {
+          generation: localGen,
+          expiresAt: Date.now() + LOCAL_CACHE_TTL_MS,
+          value,
+        });
+      }
+      return value;
+    })
+    .finally(() => {
+      inFlightLoads.delete(localInFlightKey);
+      invalidatedInFlightLoads.delete(localInFlightKey);
+    });
+  inFlightLoads.set(localInFlightKey, localLoad);
+  return localLoad;
+}
+
 /**
  * Caches only successful JSON-compatible dashboard results. Redis is optional:
- * an absent or unhealthy client always falls through to the original loader.
+ * an absent or unhealthy client falls back to the process-local TTL cache.
  *
  * The tenant generation and value are read together. Mutations increment the
  * generation, so an older in-flight read cannot repopulate a valid stale entry.
@@ -183,50 +242,15 @@ export async function cachedDashboardRead<T>(
   options: { isCacheable?: (value: T) => boolean } = {},
 ): Promise<T> {
   if (!redisClient) {
-    if (localBypassActive(organizationId)) return loader();
-    const localGen = localGenerationByOrg.get(organizationId) ?? 0;
-    const localKey = dataKey(organizationId, resource);
-    const cached = localFallbackCache.get(localKey);
-    if (
-      cached &&
-      cached.generation === localGen &&
-      cached.expiresAt > Date.now() &&
-      (options.isCacheable?.(cached.value as T) ?? true)
-    ) {
-      return cached.value as T;
-    }
-    const localInFlightKey = `${localKey}:local:${localGen}`;
-    const existingLocalLoad = inFlightLoads.get(localInFlightKey);
-    if (existingLocalLoad) return existingLocalLoad as Promise<T>;
-    const localLoad = loader()
-      .then((value) => {
-        if (
-          !invalidatedInFlightLoads.has(localInFlightKey) &&
-          !localBypassActive(organizationId) &&
-          (localGenerationByOrg.get(organizationId) ?? 0) === localGen &&
-          (options.isCacheable?.(value) ?? true)
-        ) {
-          if (localFallbackCache.size >= LOCAL_CACHE_MAX_ENTRIES) {
-            localFallbackCache.clear();
-          }
-          localFallbackCache.set(localKey, {
-            generation: localGen,
-            expiresAt: Date.now() + LOCAL_CACHE_TTL_MS,
-            value,
-          });
-        }
-        return value;
-      })
-      .finally(() => {
-        inFlightLoads.delete(localInFlightKey);
-        invalidatedInFlightLoads.delete(localInFlightKey);
-      });
-    inFlightLoads.set(localInFlightKey, localLoad);
-    return localLoad;
+    return readWithLocalFallback(organizationId, resource, loader, options, true);
   }
-  if (localBypassActive(organizationId)) return loader();
+  if (localBypassActive(organizationId)) {
+    return readWithLocalFallback(organizationId, resource, loader, options, false);
+  }
   const client = readyClient();
-  if (!client) return loader();
+  if (!client) {
+    return readWithLocalFallback(organizationId, resource, loader, options, false);
+  }
 
   const tenantGenerationKey = generationKey(organizationId);
   const tenantDataKey = dataKey(organizationId, resource);
@@ -251,7 +275,7 @@ export async function cachedDashboardRead<T>(
     bypassGlobally();
     bypassLocally(organizationId);
     logCacheError("read", error);
-    return loader();
+    return readWithLocalFallback(organizationId, resource, loader, options, false);
   }
 
   const inFlightKey = `${tenantDataKey}:${generation}`;
@@ -302,13 +326,8 @@ export async function invalidateDashboardCache(organizationId: string) {
       invalidatedInFlightLoads.add(inFlightKey);
     }
   }
+  invalidateLocalCacheForOrg(organizationId);
   if (!redisClient) {
-    localGenerationByOrg.set(organizationId, (localGenerationByOrg.get(organizationId) ?? 0) + 1);
-    for (const cacheKey of localFallbackCache.keys()) {
-      if (cacheKey.startsWith(tenantKeyPrefix)) {
-        localFallbackCache.delete(cacheKey);
-      }
-    }
     return;
   }
   const invalidationVersion = (pendingInvalidations.get(organizationId) ?? 0) + 1;
