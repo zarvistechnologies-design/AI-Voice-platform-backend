@@ -481,6 +481,84 @@ function summarizeDispatch(
   };
 }
 
+export type WaitForOutboundAgentOptions = {
+  roomName: string;
+  dispatchId: string;
+  agentName: string;
+  initialDispatch?: AgentDispatch;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  listDispatch: (roomName: string) => Promise<AgentDispatch[]>;
+  listParticipants: (roomName: string) => Promise<Array<{
+    kind?: number;
+    identity?: string;
+    attributes?: Record<string, string>;
+  }>>;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Waits for an AI agent worker participant to accept the dispatch and connect to
+ * the LiveKit room before placing an outbound SIP invite, preventing silent
+ * calls when workers are saturated (`WS_FULL`) or offline.
+ */
+export async function waitForOutboundAgentJoin(
+  options: WaitForOutboundAgentOptions,
+): Promise<{ dispatch?: AgentDispatch; health: AgentDispatchHealth; waitedMs: number }> {
+  const timeoutMs = Math.max(0, options.timeoutMs ?? env.livekitOutboundAgentWaitMs);
+  const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 200);
+  const sleep = options.sleep ?? defaultSleep;
+  const startedAt = Date.now();
+  let latestDispatch = options.initialDispatch;
+
+  if (timeoutMs === 0) {
+    return {
+      dispatch: latestDispatch,
+      health: summarizeDispatch(latestDispatch, options.roomName, options.dispatchId),
+      waitedMs: 0,
+    };
+  }
+
+  const deadline = startedAt + timeoutMs;
+  while (true) {
+    const [dispatches, participants] = await Promise.all([
+      options.listDispatch(options.roomName).catch(() => [] as AgentDispatch[]),
+      options.listParticipants(options.roomName).catch(() => []),
+    ]);
+    const matchedDispatch = dispatches.find((item) => item.id === options.dispatchId) ?? dispatches[0];
+    if (matchedDispatch) latestDispatch = matchedDispatch;
+
+    const hasAgentParticipant = participants.some(
+      (participant) =>
+        participant.kind === ParticipantInfo_Kind.AGENT
+        || participant.attributes?.["lk.agent_name"] === options.agentName,
+    );
+    const health = summarizeDispatch(latestDispatch, options.roomName, options.dispatchId);
+    if (hasAgentParticipant) {
+      return { dispatch: latestDispatch, health, waitedMs: Date.now() - startedAt };
+    }
+
+    const failedOnly = health.jobs.length > 0 && health.jobs.every((job) => job.status === "failed");
+    if (failedOnly) {
+      throw new HttpError(
+        503,
+        `Agent worker "${options.agentName}" failed before dialing: ${health.message}`,
+      );
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new HttpError(
+        503,
+        `No available "${options.agentName}" worker joined the call room within ${timeoutMs}ms (${health.message})`,
+      );
+    }
+    await sleep(Math.min(pollIntervalMs, remainingMs));
+  }
+}
+
 function callDurationSeconds(startedAt: Date | null | undefined, endedAt: Date) {
   return startedAt ? Math.max(0, Math.round((endedAt.getTime() - startedAt.getTime()) / 1000)) : 0;
 }
@@ -1648,6 +1726,25 @@ export async function startOutboundCall(
     await fenceSetupStage("dispatch_created", { livekitDispatchId: agentDispatch.id });
     console.log(JSON.stringify({ event: "outbound-agent-dispatched", callId: call.id, room: name, elapsedMs: Date.now() - startedAt }));
 
+    const agentJoinResult = await waitForOutboundAgentJoin({
+      roomName: name,
+      dispatchId: agentDispatch.id,
+      agentName: env.livekitAgentName,
+      initialDispatch: agentDispatch,
+      listDispatch: (room) => dispatch.listDispatch(room),
+      listParticipants: (room) => rooms.listParticipants(room),
+    });
+    if (agentJoinResult.waitedMs > 0) {
+      console.log(JSON.stringify({
+        event: "outbound-agent-joined-before-dial",
+        callId: call.id,
+        room: name,
+        dispatchId: agentDispatch.id,
+        waitedMs: agentJoinResult.waitedMs,
+        dispatchState: agentJoinResult.health.state,
+      }));
+    }
+
     await fenceSetupStage("dialing");
     // Keep this final renewal adjacent to the non-transactional SIP side
     // effect. The durable CDR guard still blocks mutation if this process is
@@ -1723,13 +1820,18 @@ export async function startOutboundCall(
 
     const participants = await rooms.listParticipants(name).catch(() => []);
     const region = participants.find((item) => item.region)?.region ?? "";
+    const latestDispatches = await dispatch.listDispatch(name).catch(() => [] as AgentDispatch[]);
+    const resolvedDispatch =
+      latestDispatches.find((item) => item.id === agentDispatch.id)
+      ?? agentJoinResult.dispatch
+      ?? agentDispatch;
 
     return {
       callId: call.id,
       roomName: name,
       participantId: participant.participantId,
       dispatchId: agentDispatch.id,
-      dispatch: summarizeDispatch(agentDispatch, name, agentDispatch.id, region),
+      dispatch: summarizeDispatch(resolvedDispatch, name, agentDispatch.id, region),
     };
   } catch (error) {
     const roomCleanupVerified = !roomCreationAttempted || await closeAndVerifyLiveKitRoom(name);

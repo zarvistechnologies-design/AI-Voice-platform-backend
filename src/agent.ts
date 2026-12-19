@@ -5286,6 +5286,7 @@ cli.runApp(
     agent: fileURLToPath(import.meta.url),
     agentName: env.livekitAgentName,
     numIdleProcesses: env.livekitAgentIdleProcesses,
+    loadThreshold: env.livekitAgentLoadThreshold,
     initializeProcessTimeout: env.livekitAgentInitializeTimeoutMs,
     shutdownProcessTimeout: env.livekitAgentShutdownTimeoutMs,
   }),

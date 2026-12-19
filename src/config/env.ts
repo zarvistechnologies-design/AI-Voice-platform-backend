@@ -147,7 +147,9 @@ export const env = {
   livekitApiSecret: process.env.LIVEKIT_API_SECRET ?? "",
   livekitAgentName:
     process.env.LIVEKIT_AGENT_NAME ?? process.env.AGENT_NAME ?? "voice-platform-agent",
-  livekitAgentIdleProcesses: nonNegativeIntegerEnv("LIVEKIT_AGENT_IDLE_PROCESSES", 2),
+  livekitAgentIdleProcesses: nonNegativeIntegerEnv("LIVEKIT_AGENT_IDLE_PROCESSES", 6),
+  livekitAgentLoadThreshold: boundedNumberEnv("LIVEKIT_AGENT_LOAD_THRESHOLD", 0.9, 0.5, 0.99),
+  livekitOutboundAgentWaitMs: nonNegativeIntegerEnv("LIVEKIT_OUTBOUND_AGENT_WAIT_MS", 8000),
   livekitAgentInitializeTimeoutMs: positiveIntegerEnv("LIVEKIT_AGENT_INITIALIZE_TIMEOUT_MS", 60000),
   livekitAgentShutdownTimeoutMs: positiveIntegerEnv("LIVEKIT_AGENT_SHUTDOWN_TIMEOUT_MS", 60000),
   livekitSipInboundTrunkId: process.env.LIVEKIT_SIP_INBOUND_TRUNK_ID ?? "",
