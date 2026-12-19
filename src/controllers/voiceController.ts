@@ -5,6 +5,7 @@ import { SIPTransport } from "@livekit/protocol";
 
 import { env } from "../config/env.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
+import { sanitizePublicVoiceData, sanitizePublicVoiceText } from "../utils/publicVoiceSanitizer.js";
 import {
   assertWhiteLabelAgentModelAccess,
   assertWhiteLabelPublicCallCapacity,
@@ -1757,11 +1758,12 @@ export async function createOutboundCallForOrg(
 export async function createOutboundCall(request: AuthenticatedRequest, response: Response) {
   const userId = ownerId(request);
   const agent = await findAgent(request);
-  response.status(202).json(await createOutboundCallForOrg(userId, agent, {
+  const result = await createOutboundCallForOrg(userId, agent, {
     phoneNumber: request.body.phoneNumber,
     phoneNumberId: request.body.phoneNumberId,
     metadata: request.body.metadata,
-  }));
+  });
+  response.status(202).json(sanitizePublicVoiceData(result));
 }
 
 export async function previewVoice(request: AuthenticatedRequest, response: Response) {
@@ -2476,7 +2478,7 @@ export async function deletePhoneNumber(request: AuthenticatedRequest, response:
       try {
         await removePhoneNumberRouting(phone.number, userId);
       } catch (error) {
-        warnings.push(`LiveKit cleanup: ${error instanceof Error ? error.message : String(error)}`);
+        warnings.push(`Voice routing cleanup: ${sanitizePublicVoiceText(error instanceof Error ? error.message : String(error), "Cleanup did not complete.")}`);
       }
     }
 

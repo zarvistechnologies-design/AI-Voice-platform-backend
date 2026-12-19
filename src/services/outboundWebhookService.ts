@@ -7,6 +7,7 @@ import {
   type OutboundWebhookEvent,
 } from "../models/WebhookEndpoint.js";
 import { decryptSecret } from "../utils/secretCrypto.js";
+import { sanitizePublicVoiceData } from "../utils/publicVoiceSanitizer.js";
 import { productNameForOrganization } from "./whiteLabelService.js";
 
 const retrySeconds = [60, 300, 1800, 7200, 43200];
@@ -96,8 +97,14 @@ export function webhookData(data: unknown) {
   const direction = textValue(raw.direction);
   const route = routeNumberDetails(raw);
   const voip = objectValue(raw.voip);
-  return {
+  const sessionId = textValue(raw.livekitRoomName);
+  const dispatchId = textValue(raw.livekitDispatchId);
+  const participantId = textValue(raw.livekitParticipantId);
+  return sanitizePublicVoiceData({
     ...raw,
+    ...(sessionId ? { sessionId } : {}),
+    ...(dispatchId ? { dispatchId } : {}),
+    ...(participantId ? { participantId } : {}),
     customFields: objectValue(raw.customFields),
     metadata: objectValue(raw.metadata),
     callerNumber: route.callerNumber,
@@ -112,7 +119,7 @@ export function webhookData(data: unknown) {
       to: route.calledNumber,
       direction,
     },
-  };
+  });
 }
 
 function bodyFor(eventId: string, event: OutboundWebhookEvent, data: unknown) {

@@ -14,6 +14,7 @@ import {
 } from "./assistantInsightsService.js";
 import { env } from "../config/env.js";
 import { HttpError } from "../utils/httpError.js";
+import { sanitizePublicVoiceData, sanitizePublicVoiceText } from "../utils/publicVoiceSanitizer.js";
 import { listAssistantIntegrations, previewAssistantIntegration } from "./assistantIntegrationService.js";
 import {
   applyExtendedAgentUpdate,
@@ -390,7 +391,7 @@ export const assistantToolDefinitions = [
         properties: {
           callId: {
             type: "string",
-            description: "The ID of the call or LiveKit room name. If omitted, the latest call with a transcript is returned.",
+            description: "The ID of the call or session ID. If omitted, the latest call with a transcript is returned.",
           },
           agentName: {
             type: "string",
@@ -411,7 +412,7 @@ export const assistantToolDefinitions = [
         properties: {
           callId: {
             type: "string",
-            description: "The ID of the call or LiveKit room name. If omitted, details for the latest call are returned.",
+            description: "The ID of the call or session ID. If omitted, details for the latest call are returned.",
           },
         },
         additionalProperties: false,
@@ -823,7 +824,7 @@ export async function runAssistantTool(
         status: call.status,
         durationSeconds: Math.round(call.durationSeconds ?? 0),
         endReason: call.endReason || undefined,
-        errorMessage: call.errorMessage || undefined,
+        errorMessage: call.errorMessage ? sanitizePublicVoiceText(call.errorMessage) : undefined,
         sentiment: call.sentimentLabel || undefined,
         hasTranscript: rawTurns.length > 0,
         transcriptSnippet,
@@ -898,7 +899,7 @@ export async function runAssistantTool(
           date: latestAny.startedAt ?? latestAny.createdAt,
           durationSeconds: Math.round(latestAny.durationSeconds ?? 0),
           endReason: latestAny.endReason || undefined,
-          errorMessage: latestAny.errorMessage || undefined,
+          errorMessage: latestAny.errorMessage ? sanitizePublicVoiceText(latestAny.errorMessage) : undefined,
           message: "The latest call in this workspace has no transcript recorded (e.g. call dropped before audio exchange or had zero duration).",
         };
       }
@@ -974,7 +975,7 @@ export async function runAssistantTool(
       durationSeconds: Math.round(call.durationSeconds ?? 0),
       date: call.startedAt ?? call.createdAt,
       endReason: call.endReason || "Normal completion",
-      errorMessage: call.errorMessage || null,
+      errorMessage: call.errorMessage ? sanitizePublicVoiceText(call.errorMessage) : null,
       recordingUrl: call.recordingUrl || null,
       recordingStatus: call.recordingStatus || "none",
       latency: {
@@ -1001,8 +1002,8 @@ export async function runAssistantTool(
       sentiment: call.sentimentLabel || undefined,
       campaignId: call.campaignId ? String(call.campaignId) : undefined,
       campaignLeadId: call.campaignLeadId ? String(call.campaignLeadId) : undefined,
-      customFields: (call as Record<string, unknown>).customFields ?? {},
-      metadata: (call as Record<string, unknown>).metadata ?? {},
+      customFields: sanitizePublicVoiceData((call as Record<string, unknown>).customFields ?? {}),
+      metadata: sanitizePublicVoiceData((call as Record<string, unknown>).metadata ?? {}),
       structuredOutput: call.structuredOutput ?? {},
       structuredOutputStatus: call.structuredOutputStatus || undefined,
     };

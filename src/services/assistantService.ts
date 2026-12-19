@@ -1,5 +1,6 @@
 import { env } from "../config/env.js";
 import { HttpError } from "../utils/httpError.js";
+import { sanitizePublicVoiceData, sanitizePublicVoiceText } from "../utils/publicVoiceSanitizer.js";
 import { assistantToolDefinitions, runAssistantTool } from "./assistantToolService.js";
 import { proposeAssistantAction, type AssistantActionPreview } from "./assistantActionService.js";
 
@@ -119,9 +120,14 @@ export async function askVozonAssistant(
         invokedTools.push(toolCall.function.name);
         let content: string;
         try {
-          content = JSON.stringify(await runAssistantTool(organizationId, toolCall.function.name, toolCall.function.arguments));
+          const result = await runAssistantTool(organizationId, toolCall.function.name, toolCall.function.arguments);
+          content = JSON.stringify(sanitizePublicVoiceData(result));
         } catch (error) {
-          content = JSON.stringify({ error: error instanceof HttpError ? error.message : "The Vozon lookup failed." });
+          content = JSON.stringify({
+            error: error instanceof HttpError
+              ? sanitizePublicVoiceText(error.message, "The Vozon lookup failed.")
+              : "The Vozon lookup failed.",
+          });
         }
         return { role: "tool" as const, tool_call_id: toolCall.id, content };
       }));

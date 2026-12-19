@@ -31,6 +31,32 @@ import { WhatsAppContactGroupModel, WhatsAppTemplateModel } from "../models/What
 import { WhiteLabelSubscriptionModel } from "../models/WhiteLabelSubscription.js";
 import { draftSchema, findOwnedAutomation, graphSchema, validateAutomation } from "../services/automationDefinitionService.js";
 import { registerWhatsAppAndWorkflowMcpTools } from "../services/mcpPlatformToolService.js";
+import { sanitizePublicVoiceData, sanitizePublicVoiceText } from "../utils/publicVoiceSanitizer.js";
+
+async function executeMcpAssistantTool(
+  organizationId: string,
+  toolName: string,
+  rawArgs: unknown,
+  context: { userId?: string } = {},
+) {
+  try {
+    const result = await runAssistantTool(
+      organizationId,
+      toolName,
+      typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs),
+      context,
+    );
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(sanitizePublicVoiceData(result)) }],
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "The Vozon tool request failed.";
+    return {
+      isError: true as const,
+      content: [{ type: "text" as const, text: sanitizePublicVoiceText(message, "The Vozon tool request failed.") }],
+    };
+  }
+}
 
 const resourceUrl = getMcpServerUrl();
 const oauthMetadata = getMcpAuthorizationMetadata() as OAuthMetadata;
@@ -88,9 +114,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async () => ({
-      content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "list_agents", "{}")) }],
-    }),
+    async () => executeMcpAssistantTool(organizationId, "list_agents", "{}"),
   );
 
   server.registerTool(
@@ -102,9 +126,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async ({ agentNameOrId }) => ({
-      content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_agent_details", JSON.stringify({ agentNameOrId }))) }],
-    }),
+    async ({ agentNameOrId }) => executeMcpAssistantTool(organizationId, "get_agent_details", { agentNameOrId }),
   );
 
   server.registerTool(
@@ -121,7 +143,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "create_agent", JSON.stringify(args))) }] }
+      ? executeMcpAssistantTool(organizationId, "create_agent", args)
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can create voice agents." }] },
   );
 
@@ -186,7 +208,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "update_agent", JSON.stringify(args), { userId })) }] }
+      ? executeMcpAssistantTool(organizationId, "update_agent", args, { userId })
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can update voice agents." }] },
   );
 
@@ -203,7 +225,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "start_outbound_call", JSON.stringify(args), { userId })) }] }
+      ? executeMcpAssistantTool(organizationId, "start_outbound_call", args, { userId })
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can trigger outbound calls." }] },
   );
 
@@ -216,9 +238,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async ({ limit }) => ({
-      content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_recent_calls", JSON.stringify({ limit }))) }],
-    }),
+    async ({ limit }) => executeMcpAssistantTool(organizationId, "get_recent_calls", { limit }),
   );
 
   server.registerTool(
@@ -228,9 +248,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({ days: z.number().int().min(1).max(90).default(7) }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async ({ days }) => ({
-      content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_call_summary", JSON.stringify({ days }))) }],
-    }),
+    async ({ days }) => executeMcpAssistantTool(organizationId, "get_call_summary", { days }),
   );
 
   server.registerTool(
@@ -238,14 +256,12 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
     {
       description: "Retrieve the full verbatim conversation transcript of a call (turn-by-turn dialog between caller and voice agent), along with duration, sentiment, recording URL, and caller phone number. If callId is omitted, it retrieves the most recent call with a transcript.",
       inputSchema: z.object({
-        callId: z.string().optional().describe("Optional call ID or room name. If omitted, the latest call with a transcript is returned."),
+        callId: z.string().optional().describe("Optional call ID or session ID. If omitted, the latest call with a transcript is returned."),
         agentName: z.string().optional().describe("Optional agent name to find the latest call for."),
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => ({
-      content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_call_transcript", JSON.stringify(args))) }],
-    }),
+    async (args) => executeMcpAssistantTool(organizationId, "get_call_transcript", args),
   );
 
   server.registerTool(
@@ -253,13 +269,11 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
     {
       description: "Retrieve technical diagnostics and metrics for a specific call (or latest call), including latency (P50/P90), cost breakdown, error messages, SIP termination codes, and recording URL.",
       inputSchema: z.object({
-        callId: z.string().optional().describe("Optional call ID. If omitted, details for the latest call are returned."),
+        callId: z.string().optional().describe("Optional call ID or session ID. If omitted, details for the latest call are returned."),
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => ({
-      content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_call_details", JSON.stringify(args))) }],
-    }),
+    async (args) => executeMcpAssistantTool(organizationId, "get_call_details", args),
   );
 
   server.registerTool(
@@ -269,9 +283,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async () => ({
-      content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "list_phone_numbers", "{}")) }],
-    }),
+    async () => executeMcpAssistantTool(organizationId, "list_phone_numbers", "{}"),
   );
 
   server.registerTool(
@@ -281,7 +293,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async () => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "list_campaigns", "{}")) }] }),
+    async () => executeMcpAssistantTool(organizationId, "list_campaigns", "{}"),
   );
 
   server.registerTool(
@@ -291,7 +303,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({ campaignNameOrId: z.string().optional() }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_campaign_performance", JSON.stringify(args))) }] }),
+    async (args) => executeMcpAssistantTool(organizationId, "get_campaign_performance", args),
   );
 
   server.registerTool(
@@ -301,7 +313,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({ campaignNameOrId: z.string().optional() }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_follow_up_candidates", JSON.stringify(args))) }] }),
+    async (args) => executeMcpAssistantTool(organizationId, "get_follow_up_candidates", args),
   );
 
   server.registerTool(
@@ -311,7 +323,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({ agentNameOrId: z.string(), days: z.number().int().min(1).max(90).optional() }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_agent_performance", JSON.stringify(args))) }] }),
+    async (args) => executeMcpAssistantTool(organizationId, "get_agent_performance", args),
   );
 
   server.registerTool(
@@ -321,7 +333,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({ agentNameOrId: z.string(), query: z.string() }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "search_agent_knowledge", JSON.stringify(args))) }] }),
+    async (args) => executeMcpAssistantTool(organizationId, "search_agent_knowledge", args),
   );
 
   server.registerTool(
@@ -348,7 +360,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "create_campaign", JSON.stringify(args), { userId })) }] }
+      ? executeMcpAssistantTool(organizationId, "create_campaign", args, { userId })
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can create campaigns." }] },
   );
 
@@ -370,7 +382,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "add_campaign_contacts", JSON.stringify(args), { userId })) }] }
+      ? executeMcpAssistantTool(organizationId, "add_campaign_contacts", args, { userId })
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can add campaign contacts." }] },
   );
 
@@ -387,7 +399,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "control_campaign", JSON.stringify(args), { userId })) }] }
+      ? executeMcpAssistantTool(organizationId, "control_campaign", args, { userId })
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can control campaigns." }] },
   );
 
@@ -405,7 +417,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "add_agent_knowledge", JSON.stringify(args), { userId })) }] }
+      ? executeMcpAssistantTool(organizationId, "add_agent_knowledge", args, { userId })
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can modify knowledge sources." }] },
   );
 
@@ -416,7 +428,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async () => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "list_webhooks", "{}", { userId })) }] }),
+    async () => executeMcpAssistantTool(organizationId, "list_webhooks", "{}", { userId }),
   );
 
   server.registerTool(
@@ -432,7 +444,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "create_webhook", JSON.stringify(args), { userId })) }] }
+      ? executeMcpAssistantTool(organizationId, "create_webhook", args, { userId })
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can create webhooks." }] },
   );
 
@@ -444,7 +456,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     },
     async (args) => canWrite
-      ? { content: [{ type: "text" as const, text: JSON.stringify(await runAssistantTool(organizationId, "delete_webhook", JSON.stringify(args), { userId })) }] }
+      ? executeMcpAssistantTool(organizationId, "delete_webhook", args, { userId })
       : { isError: true, content: [{ type: "text" as const, text: "Only workspace owners and admins can delete webhooks." }] },
   );
 
@@ -455,7 +467,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async () => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "list_connected_integrations", "{}", { userId })) }] }),
+    async () => executeMcpAssistantTool(organizationId, "list_connected_integrations", "{}", { userId }),
   );
 
   server.registerTool(
@@ -465,7 +477,7 @@ const mcpHandler = createMcpHandler((context: McpRequestContext) => {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async () => ({ content: [{ type: "text", text: JSON.stringify(await runAssistantTool(organizationId, "get_billing_summary", "{}", { userId })) }] }),
+    async () => executeMcpAssistantTool(organizationId, "get_billing_summary", "{}", { userId }),
   );
 
   server.registerTool("list_automations", {

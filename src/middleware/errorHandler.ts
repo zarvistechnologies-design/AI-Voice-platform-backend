@@ -2,6 +2,7 @@ import type { ErrorRequestHandler, RequestHandler } from "express";
 
 import { env } from "../config/env.js";
 import { HttpError } from "../utils/httpError.js";
+import { sanitizePublicVoiceText } from "../utils/publicVoiceSanitizer.js";
 import type { RequestWithId } from "./requestContext.js";
 
 export const notFoundHandler: RequestHandler = (request, _response, next) => {
@@ -12,7 +13,7 @@ export const errorHandler: ErrorRequestHandler = (error, request, response, _nex
   const statusCode = error instanceof HttpError ? error.statusCode : 500;
   const requestId = (request as RequestWithId).requestId;
   const message = error instanceof HttpError
-    ? error.message
+    ? sanitizePublicVoiceText(error.message, "The server could not complete this request.")
     : "The server could not complete this request.";
 
   if (statusCode >= 500) {
